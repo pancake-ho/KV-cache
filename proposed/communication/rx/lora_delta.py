@@ -10,8 +10,8 @@ from ..tx.transport import connect_to_es, send_frame
 from .transport import read_into, receive_frame
 
 
-def run(adapter):
-    with connect_to_es(config.ES_IP, config.UD_IP, config.PORT) as peer:
+def run(adapter, port):
+    with connect_to_es(config.ES_IP, config.UD_IP, port) as peer:
         peer.settimeout(config.SOCKET_TIMEOUT)
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         serve(peer, adapter)
@@ -30,7 +30,12 @@ def serve(peer, adapter):
     fingerprint_bytes = bytes.fromhex(fingerprint)
     send_frame(peer, [fingerprint_bytes], len(fingerprint_bytes))
     with torch.inference_mode():
-        while first := peer.recv(1):
+        while True:
+            peer.settimeout(None)
+            first = peer.recv(1)
+            if not first:
+                break
+            peer.settimeout(config.SOCKET_TIMEOUT)
             header = bytearray(first) + bytearray(QKV_REQUEST.size - 1)
             read_into(peer, memoryview(header)[1:])
             layer, tokens, width = QKV_REQUEST.unpack(header)
@@ -50,4 +55,4 @@ def serve(peer, adapter):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(sys.argv[1], int(sys.argv[2]))

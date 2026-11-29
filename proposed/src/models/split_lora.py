@@ -11,6 +11,11 @@ QKV = ("q_proj", "k_proj", "v_proj")
 KEY = re.compile(r"(?:^|\.)layers\.(\d+)\.self_attn\.([qkv]_proj)\.lora_([AB])\.weight$")
 
 
+def qkv_fingerprint(directory):
+    original = bytes.fromhex(adapter_fingerprint(directory))
+    return sha256(b"qkv-fixture-v1:" + original).hexdigest()
+
+
 def read_qkv_fixture(directory, model_id):
     from safetensors.torch import load_file
 
@@ -26,8 +31,7 @@ def read_qkv_fixture(directory, model_id):
     if not weights:
         raise ValueError("No QKV adapter weights")
     cfg["target_modules"] = list(QKV)
-    digest = sha256(b"qkv-fixture-v1:" + bytes.fromhex(adapter_fingerprint(directory)))
-    return cfg, weights, digest.hexdigest()
+    return cfg, weights, qkv_fingerprint(directory)
 
 
 class SplitLoRARegistry:

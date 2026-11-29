@@ -11,20 +11,11 @@ NAMESPACE_COMMAND = ("ip", "netns", "exec")
 PORT = 38197
 SOCKET_TIMEOUT = 300
 
-MODE = "bench"  # bench, smoke, split_lora
-SPLIT_LORA_ADAPTERS = (("source", "medqa_17b"), ("target", "medqa"))
-SPLIT_LORA_PROMPT = "Explain why the heart pumps blood."
-SPLIT_LORA_TOLERANCE = 0.01
-SMOKE_MIB = 4
-
 PAIR = "1.7b-4b"
 QA_JOB = "222976"
 QA_REPORT = None
-LORA_ROUTE = "medqa"
+ADAPTERS = ("medqa_17b", "medqa")
+CACHE_MIB = 512
 REPAIR_FRACTION = 0.30
-SOURCE_PLACEMENT = "es"
-WIRE_CODEC = "bitpack5"
-SAMPLES = 2
-REPEATS = 1
-NEW_TOKENS = 8
-MEASURE_CACHE_MISS = True
+REPEATS = 2
+MAPPER_ARTIFACT = None  # Fit once in this job, or set the completed artifact directory.

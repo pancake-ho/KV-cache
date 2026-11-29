@@ -32,7 +32,7 @@ def calibration_inputs(settings, prompts, cohort):
             or not examples or any(len(row["ids"]) != spec["sequence_length"]
                                    or token_hash(row["ids"]) != row["sha256"] for row in examples)):
         raise ValueError("Base mapper's BF16 fit inputs are missing or incompatible")
-    held_out = [dict(ids=ids, line=row["line"], text_sha256=row["document_sha256"],
+    held_out = [dict(ids=ids, line=row.get("line", row.get("question_id")), text_sha256=row["document_sha256"],
                      sha256=row["token_sha256"]) for row, (ids, _) in zip(cohort, prompts, strict=True)]
     check_split(held_out, examples, spec["sequence_length"])
     local_models = {}
@@ -49,22 +49,27 @@ def calibration_inputs(settings, prompts, cohort):
     return base, spec, examples_file, examples, local_models
 
 
-def adapter_trace(identity, examples, scratch, *, role, endpoint, stride, device):
+def adapter_trace(identity, examples, scratch, *, role, endpoint, stride, device,
+                  model_context=None):
     import torch
 
+    def activate(model):
+        if model_context is not None:
+            return model_context(model, endpoint)
+        return active_model(model, endpoint, identity.revision)
+
     return collect(identity, examples, scratch, role=role, stride=stride,
-                   device=device, dtype=torch.bfloat16,
-                   model_context=lambda model: active_model(model, endpoint, identity.revision))
+                   device=device, dtype=torch.bfloat16, model_context=activate)
 
 
-def fit(settings, report, output, device, prompts, cohort):
+def fit(settings, report, output, device, prompts, cohort, *, model_context=None):
     import torch
 
     base, spec, examples_file, examples, local_models = calibration_inputs(settings, prompts, cohort)
 
     def trace(role, endpoint, scratch):
         return adapter_trace(local_models[role], examples, scratch, role=role, endpoint=endpoint,
-                             stride=spec["stride"], device=device)
+                             stride=spec["stride"], device=device, model_context=model_context)
 
     report["fitted_routes"] = {}
     output_root = output.parent / "lora_artifacts"
