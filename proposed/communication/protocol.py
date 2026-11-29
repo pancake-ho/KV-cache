@@ -5,6 +5,7 @@ from struct import Struct
 NAMESPACE = Struct("!Q")
 HEADER = Struct("!Q")
 MAX_BYTES = 1 << 30
+QKV_REQUEST = Struct("!III")  # layer, token count, hidden width
 
 
 def namespace_id():

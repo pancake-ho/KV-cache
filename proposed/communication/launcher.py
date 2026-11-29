@@ -96,5 +96,40 @@ def main(*, profile_stages=False, warmup_each_question=False, native_control=Fal
         finalize_network_report(output)
 
 
+def run_split_lora():
+    from .metrics.record import write_row
+
+    root = Path("results/e2e").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    job = os.environ["SLURM_JOB_ID"]
+    output = Path(mkdtemp(prefix=f"ud_es_{job}_split_lora_", dir=root))
+    print(f"Results {output}", flush=True)
+    snapshot_network(output, "before")
+
+    for role, adapter in config.SPLIT_LORA_ADAPTERS:
+        es = namespace_command(config.ES_NAMESPACE, "split_lora", role, adapter, output)
+        ud = namespace_command(config.UD_NAMESPACE, "rx.lora_delta", adapter)
+        server = subprocess.Popen(es)
+        try:
+            subprocess.run(ud, check=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+            status = server.wait(timeout=30)
+            if status:
+                raise subprocess.CalledProcessError(status, es)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+    snapshot_network(output, "after")
+    with (output / "report.jsonl").open("a", encoding="utf-8") as report:
+        write_row(report, {"kind": "summary", "models": len(config.SPLIT_LORA_ADAPTERS),
+                           "passed": True})
+    finalize_network_report(output)
+
+
 if __name__ == "__main__":
     main()

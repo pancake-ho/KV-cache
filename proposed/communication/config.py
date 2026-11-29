@@ -11,7 +11,10 @@ NAMESPACE_COMMAND = ("ip", "netns", "exec")
 PORT = 38197
 SOCKET_TIMEOUT = 300
 
-MODE = "bench"  # Change to "bench" after the network smoke passes.
+MODE = "bench"  # bench, smoke, split_lora
+SPLIT_LORA_ADAPTERS = (("source", "medqa_17b"), ("target", "medqa"))
+SPLIT_LORA_PROMPT = "Explain why the heart pumps blood."
+SPLIT_LORA_TOLERANCE = 0.01
 SMOKE_MIB = 4
 
 PAIR = "1.7b-4b"

@@ -11,7 +11,7 @@ def _run(*command):
 
 
 def run():
-    experiment = os.environ.get("KV_COMM_EXPERIMENT")
+    experiment = os.environ.get("KV_COMM_EXPERIMENT") or config.MODE
     repair_selection_sweep = experiment == "repair_selection"
     uncapped = experiment in {"headroom", "native_control", "repair_selection"}
     rate_args = [] if uncapped or config.NETEM_RATE is None else ["rate", config.NETEM_RATE]
@@ -39,6 +39,10 @@ def run():
             "dev", device, "root", "netem", "delay", config.NETEM_DELAY,
             *rate_args,
         )
+
+    if experiment == "split_lora":
+        launcher.run_split_lora()
+        return
 
     if not uncapped:
         launcher.main()
