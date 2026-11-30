@@ -1,11 +1,13 @@
 """Settings for the single-node UD–ES TCP experiment."""
 
 from getpass import getuser
+from os import getenv
 from pathlib import Path
 
 DATASET = "hotpotqa"  # qasper or hotpotqa
 HOTPOTQA_PATH = Path("/data") / getuser() / "kv_mapper_optim_runs/datasets/hotpot-dev-distractor.parquet"
 HOTPOTQA_QUESTIONS = 8
+HOTPOTQA_SKIP = 0
 
 ES_NAMESPACE = "kv-es"
 UD_NAMESPACE = "kv-ud"
@@ -29,3 +31,24 @@ MAPPER_ARTIFACT = Path(
     "/data/surt321/repos/lab/kv_cache/results/e2e/"
     "ud_es_225283_nf_hjtnd/lora_artifacts/medqa"
 )  # Fit once in this job, or set the completed artifact directory.
+
+
+# Select a fixed paper run per Slurm job, e.g. KV_TOP_ARCH_MAIN=quality:medqa:30.
+# Jobs inherit this value in every ES/UD process.
+MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
+if MAIN_RUN is not None:
+    parts = MAIN_RUN.split(":")
+    if (len(parts) != 3 or parts[0] not in {"quality", "link"}
+            or parts[1] not in {"medqa", "medmcqa", "fpb"} or parts[2] not in {"30", "60"}):
+        raise ValueError("Expected KV_TOP_ARCH_MAIN={quality|link}:{medqa|medmcqa|fpb}:{30|60}")
+    experiment, target, repair = parts
+    if ADAPTERS != ("medqa_17b", target):
+        MAPPER_ARTIFACT = None
+    ADAPTERS = ("medqa_17b", target)
+    DATASET = "hotpotqa"
+    REPAIR_FRACTION = int(repair) / 100
+    # The link run samples 20 prefix lengths from the same 100-question holdout.
+    HOTPOTQA_SKIP = 8
+    HOTPOTQA_QUESTIONS = 100 if experiment == "quality" else 20
+    NETEM_RATE = None if experiment == "quality" else "100mbit"
+    REPEATS = 1 if experiment == "quality" else 2

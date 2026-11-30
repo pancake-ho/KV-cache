@@ -30,17 +30,21 @@ def settings_for_run():
     pilot = serving.E2E_PROFILES["semcache_policy_pilot"]
     case = {**pilot["scenarios"][0], "cache_mib": config.CACHE_MIB, "codec": "bitpack5"}
     profile = {**pilot, "scenarios": [case], "repeats": config.REPEATS, "lora_stage": "fit"}
+    if config.MAIN_RUN is not None:
+        profile["paper_run"] = config.MAIN_RUN
     if config.DATASET == "hotpotqa":
         from ..validation.reuse_experiment.hotpotqa_cohort import DATASET, DATA_SHA256
 
         if config.HOTPOTQA_QUESTIONS < 1:
             raise ValueError("HOTPOTQA_QUESTIONS must be positive")
-        profile["documents"] = config.HOTPOTQA_QUESTIONS
+        profile.update(documents=config.HOTPOTQA_QUESTIONS, questions_per_document=1)
         profile.pop("reuse_experiment")
         profile["hotpotqa"] = {
             "dataset": DATASET, "path": str(Path(config.HOTPOTQA_PATH).expanduser().resolve()),
-            "sha256": DATA_SHA256,
+            "sha256": DATA_SHA256, "skip": config.HOTPOTQA_SKIP,
         }
+        if config.MAIN_RUN is not None:
+            profile["hotpotqa"]["pool_size"] = 100
         case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
     elif config.DATASET != "qasper":
         raise ValueError(f"Unknown Top-Arch dataset: {config.DATASET}")

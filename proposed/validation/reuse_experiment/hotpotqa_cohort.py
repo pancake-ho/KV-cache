@@ -22,6 +22,13 @@ def load_hotpotqa_cohort(spec, reference, profile, template, tokenizers, seed):
     rows = read_table(path, columns=["id", "question", "answer", "context", "supporting_facts"]).to_pylist()
     Random(seed).shuffle(rows)
     minimum, maximum = profile["prefix_tokens"]
+    skip = spec.get("skip", 0)
+    if type(skip) is not int or skip < 0:
+        raise ValueError("HotpotQA skip must be a nonnegative integer")
+    count = profile["documents"]
+    pool_size = spec.get("pool_size", count)
+    if type(pool_size) is not int or not 1 <= count <= pool_size:
+        raise ValueError("HotpotQA pool_size must cover the requested cohort")
     cohort, prompts, seen = [], [], set()
     for row in rows:
         question, answer = row["question"].strip(), row["answer"].strip()
@@ -45,12 +52,18 @@ def load_hotpotqa_cohort(spec, reference, profile, template, tokenizers, seed):
         if not minimum <= boundary <= maximum:
             continue
         seen.add(digest)
+        if len(seen) <= skip:
+            continue
         cohort.append({
             "dataset": DATASET, "group": DATASET, "paper_id": digest, "question_id": row["id"],
             "document_sha256": digest, "token_sha256": token_hash(tokens),
             "prompt_tokens": len(tokens), "source_prefix_tokens": boundary, "answers": [answer],
         })
         prompts.append((tokens, boundary))
-        if len(cohort) == profile["documents"]:
-            return cohort, prompts
-    raise ValueError(f"Found {len(cohort)} eligible HotpotQA questions; need {profile['documents']}")
+        if len(cohort) == pool_size:
+            if count == pool_size:
+                return cohort, prompts
+            by_length = sorted(range(pool_size), key=lambda i: cohort[i]["source_prefix_tokens"])
+            indices = sorted(by_length[(2 * i + 1) * pool_size // (2 * count)] for i in range(count))
+            return [cohort[i] for i in indices], [prompts[i] for i in indices]
+    raise ValueError(f"Found {len(seen)} eligible HotpotQA questions; need {skip + pool_size}, including pilot skip")
