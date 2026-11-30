@@ -23,7 +23,7 @@ QA_JOB = "222976"
 QA_REPORT = None
 ADAPTERS = ("medqa_17b", "medqa")
 CACHE_MIB = 512
-REPAIR_FRACTION = 0.30
+REPAIR_FRACTION = 0.60
 REPEATS = 2
 MAPPER_ARTIFACT = Path(
     "/data/surt321/repos/lab/kv_cache/results/e2e/"
