@@ -150,7 +150,13 @@ def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
     if template_revision != revision:
         raise ValueError("Pinned reference Qwen tokenizer revision differs from the QA template")
     template = AutoTokenizer.from_pretrained(template_path, local_files_only=True)
-    if settings.get("evaluation_datasets") and load_runtime:
+    if hotpotqa := settings["profile"].get("hotpotqa"):
+        from .reuse_experiment.hotpotqa_cohort import load_hotpotqa_cohort
+
+        cohort, prompts = load_hotpotqa_cohort(
+            hotpotqa, old, settings["profile"], template, tokenizers, settings["seed"],
+        )
+    elif settings.get("evaluation_datasets") and load_runtime:
         from .lora_transfer.replay import generalization_cohort
 
         cohort, prompts = generalization_cohort(settings, old, template, tokenizers)

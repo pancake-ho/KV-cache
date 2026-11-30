@@ -1,5 +1,12 @@
 """Settings for the single-node UD–ES TCP experiment."""
 
+from getpass import getuser
+from pathlib import Path
+
+DATASET = "hotpotqa"  # qasper or hotpotqa
+HOTPOTQA_PATH = Path("/data") / getuser() / "kv_mapper_optim_runs/datasets/hotpot-dev-distractor.parquet"
+HOTPOTQA_QUESTIONS = 8
+
 ES_NAMESPACE = "kv-es"
 UD_NAMESPACE = "kv-ud"
 ES_IP = "10.203.0.1"
@@ -18,4 +25,7 @@ ADAPTERS = ("medqa_17b", "medqa")
 CACHE_MIB = 512
 REPAIR_FRACTION = 0.30
 REPEATS = 2
-MAPPER_ARTIFACT = None  # Fit once in this job, or set the completed artifact directory.
+MAPPER_ARTIFACT = Path(
+    "/data/surt321/repos/lab/kv_cache/results/e2e/"
+    "ud_es_225283_nf_hjtnd/lora_artifacts/medqa"
+)  # Fit once in this job, or set the completed artifact directory.

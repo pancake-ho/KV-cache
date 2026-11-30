@@ -1,0 +1,276 @@
+diff --git a/proposed/communication/benchmark.py b/proposed/communication/benchmark.py
+index 26fa99a..9b266ad 100644
+--- a/proposed/communication/benchmark.py
++++ b/proposed/communication/benchmark.py
+@@ -29,13 +29,39 @@ def settings_for_run():
+     serving.E2E_REPAIR_FRACTION = config.REPAIR_FRACTION
+     pilot = serving.E2E_PROFILES["semcache_policy_pilot"]
+     case = {**pilot["scenarios"][0], "cache_mib": config.CACHE_MIB, "codec": "bitpack5"}
+-    serving.E2E_PROFILES["top_arch"] = {
+-        **pilot, "scenarios": [case], "repeats": config.REPEATS, "lora_stage": "fit",
+-    }
++    profile = {**pilot, "scenarios": [case], "repeats": config.REPEATS, "lora_stage": "fit"}
++    if config.DATASET == "hotpotqa":
++        from ..validation.reuse_experiment.hotpotqa_cohort import DATASET, DATA_SHA256
++
++        if config.HOTPOTQA_QUESTIONS < 1:
++            raise ValueError("HOTPOTQA_QUESTIONS must be positive")
++        profile["documents"] = config.HOTPOTQA_QUESTIONS
++        profile.pop("reuse_experiment")
++        profile["hotpotqa"] = {
++            "dataset": DATASET, "path": str(Path(config.HOTPOTQA_PATH).expanduser().resolve()),
++            "sha256": DATA_SHA256,
++        }
++        case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
++    elif config.DATASET != "qasper":
++        raise ValueError(f"Unknown Top-Arch dataset: {config.DATASET}")
++    serving.E2E_PROFILES["top_arch"] = profile
+     os.environ["KV_TOP_E2E_PROFILE"] = "top_arch"
+     return resolve_settings(serving)
+ 
+ 
++def paired_hit_traces(cross, target_model, target_adapter):
++    """Use the same consumer prompt in each path and prime only the cache paths."""
++    native, full = [], []
++    for event in cross:
++        if event.kind == "producer":
++            request = replace(event.request, model_id=target_model, adapter_id=target_adapter)
++            native.append(replace(event, request=request))
++        else:
++            native.append(replace(event, kind="same"))
++            full.append(replace(event, kind="cold", prefix_request_id=None))
++    return {"full": full, "target_native": native, "cross_model": cross}
++
++
+ def evaluate(peers, output, report):
+     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                       TOKENIZERS_PARALLELISM="false")
+@@ -51,7 +77,7 @@ def evaluate(peers, output, report):
+     from ..src.cache.semcache_policy import SemCachePrefixPolicy
+     from ..src.models.split_lora import SplitLoRARegistry, qkv_fingerprint
+     from ..validation.e2e_inputs import artifact_manifest, qa_inputs, read, sha
+-    from ..validation.e2e_workload import summarize
++    from ..validation.e2e_workload import make_trace, summarize
+     from ..validation.lora_transfer.fit import fit
+     from ..validation.lora_transfer.replay import transfer_for
+     from ..validation.reuse_experiment.request_schedule import make_reuse_trace
+@@ -90,8 +116,10 @@ def evaluate(peers, output, report):
+             or transformers.__version__ != old["options"]["expected_transformers"]):
+         raise ValueError("QA dataset or runtime differs from calibration")
+ 
++    paired = "hotpotqa" in settings["profile"]
+     write_row(report, {
+         "kind": "settings", "serving": settings, "gpu": torch.cuda.get_device_name(device),
++        **({"workload": "paired explicit cache priming; one QA per context"} if paired else {}),
+         "netem_before": read_qdiscs(output, "before"),
+         "scope": "one node; ES initiates trace; TCP carries hidden states and QKV deltas; "
+                  "TTFT starts at ES; bitpack5 stores cache on ES; fit and warmup excluded",
+@@ -121,8 +149,11 @@ def evaluate(peers, output, report):
+     tokenizer = runtime.tokenizers[pair[1]]
+     profile = settings["profile"]
+     case = profile["scenarios"][0]
+-    trace = make_reuse_trace(list(zip(cohort, prompts, strict=True)), tokenizer,
+-                             pair, case, profile, settings["seed"])
++    selected = list(zip(cohort, prompts, strict=True))
++    if paired:
++        trace = make_trace(selected, tokenizer, pair, case, 1, settings["seed"])
++    else:
++        trace = make_reuse_trace(selected, tokenizer, pair, case, profile, settings["seed"])
+     adapter_for_model = dict(zip(pair, config.ADAPTERS, strict=True))
+     trace = [replace(event, request=replace(
+         event.request, adapter_id=adapter_for_model[event.request.model_id],
+@@ -145,35 +176,49 @@ def evaluate(peers, output, report):
+     mapper, _ = transfer_for("lora_fitted", settings, target, identities, snapshots, device)
+     mapper_bytes = torch.cuda.memory_allocated(device) - model_bytes
+     codec = KVBitpackCodec()
+-    replays = {name: [] for name in METHODS}
++    traces = paired_hit_traces(trace, pair[1], target) if paired else dict.fromkeys(METHODS, trace)
++    methods = tuple(traces)
++    replays = {name: [] for name in methods}
++    expected_paths = {"full": "full_recompute", "target_native": "native_kv_hit",
++                      "cross_model": "cross_model_kv_hit"}
+ 
+     def replay(method, events, tokens):
+         cache_policy = SemCachePrefixPolicy.name if method == "semcache" else "lru"
+-        kind = "full" if method == "full" else "lora_fitted"
+-        return run_trace(runtime, kind, None if method == "full" else mapper, index,
++        kind = {"full": "full", "target_native": "exact"}.get(method, "lora_fitted")
++        transfer = None if kind in {"full", "exact"} else mapper
++        return run_trace(runtime, kind, transfer, index,
+                          events, {**case, "cache_policy": cache_policy}, tokens, codec)
+ 
+     with torch.inference_mode():
+         cross = next(event for event in trace if event.kind == "cross")
+         producer = next(event for event in trace if event.request.request_id == cross.prefix_request_id)
+         warm = [producer, cross]
+-        replay("full", warm, 2)
+-        warm_rows = replay("lru", warm, 2)
+-        if warm_rows[-1]["path"] != "cross_model_kv_hit":
+-            raise RuntimeError("Warmup did not exercise compressed cross-model reuse")
++        if paired:
++            for method, events in paired_hit_traces(warm, pair[1], target).items():
++                if replay(method, events, 2)[-1]["path"] != expected_paths[method]:
++                    raise RuntimeError(f"Warmup did not exercise {method}")
++        else:
++            replay("full", warm, 2)
++            if replay("lru", warm, 2)[-1]["path"] != "cross_model_kv_hit":
++                raise RuntimeError("Warmup did not exercise compressed cross-model reuse")
+ 
+         for round_id in range(profile["repeats"]):
+-            order = METHODS if round_id % 2 == 0 else METHODS[::-1]
++            order = methods if round_id % 2 == 0 else methods[::-1]
+             for method in order:
++                events = traces[method]
+                 for session in sessions.values():
+                     session.events.clear()
+                 runtime.sync()
+                 torch.cuda.reset_peak_memory_stats(device)
+                 started = perf_counter()
+-                rows = replay(method, trace, budget)
++                rows = replay(method, events, budget)
+                 runtime.sync()
+                 wall = perf_counter() - started
+-                add_quality(rows, trace, tokenizer, eos)
++                if paired:
++                    for row, event in zip(rows, events, strict=True):
++                        if event.kind != "producer" and row["path"] != expected_paths[method]:
++                            raise RuntimeError(f"{row['request_id']}: expected {method}, got {row['path']}")
++                add_quality(rows, events, tokenizer, eos)
+                 frames = [frame for session in sessions.values() for frame in session.events]
+                 row = {
+                     "kind": "replay", "method": method, "replay": round_id, "requests": rows,
+@@ -185,11 +230,16 @@ def evaluate(peers, output, report):
+                     "hidden_bytes": sum(frame[1] for frame in frames),
+                     "delta_bytes": sum(frame[2] for frame in frames),
+                 }
++                if paired:
++                    row["producer_setup_ms"] = sum(
++                        item["application_ms"] for item in rows if item["kind"] == "producer"
++                    )
+                 write_row(report, row)
+                 replays[method].append(row)
+                 print(f"{method} replay {round_id}: {wall:.1f} s", flush=True)
+ 
+-    results = {method: summarize(rows, trace=trace, cache_capacity_bytes=config.CACHE_MIB << 20)[0]
++    results = {method: summarize(rows, trace=None if paired else traces[method],
++                                 cache_capacity_bytes=config.CACHE_MIB << 20)[0]
+                for method, rows in replays.items()}
+     write_row(report, {"kind": "summary", "methods": results})
+ 
+diff --git a/proposed/communication/config.py b/proposed/communication/config.py
+index 32fff6f..272d339 100644
+--- a/proposed/communication/config.py
++++ b/proposed/communication/config.py
+@@ -1,5 +1,12 @@
+ """Settings for the single-node UD–ES TCP experiment."""
+ 
++from getpass import getuser
++from pathlib import Path
++
++DATASET = "qasper"  # qasper or hotpotqa
++HOTPOTQA_PATH = Path("/data") / getuser() / "kv_mapper_optim_runs/datasets/hotpot-dev-distractor.parquet"
++HOTPOTQA_QUESTIONS = 8
++
+ ES_NAMESPACE = "kv-es"
+ UD_NAMESPACE = "kv-ud"
+ ES_IP = "10.203.0.1"
+diff --git a/proposed/validation/e2e_inputs.py b/proposed/validation/e2e_inputs.py
+index af88d4c..216447a 100644
+--- a/proposed/validation/e2e_inputs.py
++++ b/proposed/validation/e2e_inputs.py
+@@ -134,7 +134,13 @@ def resolve_settings(config):
+         if profile["longbench_documents_per_dataset"] < 1 or profile["qasper_documents"] < 1:
+             raise ValueError("LoRA generalization requires positive cohort sizes")
+         evaluation_datasets = [*longbench, QASPER_DATASET]
+-    if profile.get("reuse_experiment") or evaluation_datasets:
++    if hotpotqa := profile.get("hotpotqa"):
++        dataset = Path(hotpotqa["path"])
++        if not dataset.is_file():
++            raise FileNotFoundError(f"Place HotpotQA distractor validation at {dataset}")
++        if sha(dataset) != hotpotqa["sha256"]:
++            raise ValueError(f"HotpotQA distractor validation fingerprint differs at {dataset}")
++    elif profile.get("reuse_experiment") or evaluation_datasets:
+         dataset = Path(config.E2E_REUSE_DATASET).expanduser().resolve()
+         if not dataset.is_file():
+             raise FileNotFoundError(f"Place the QASPER test archive at {dataset}")
+diff --git a/proposed/validation/reuse_experiment/hotpotqa_cohort.py b/proposed/validation/reuse_experiment/hotpotqa_cohort.py
+new file mode 100644
+index 0000000..3f05414
+--- /dev/null
++++ b/proposed/validation/reuse_experiment/hotpotqa_cohort.py
+@@ -0,0 +1,56 @@
++"""Build a fixed HotpotQA diagnostic cohort without truncating its evidence."""
++
++from hashlib import sha256
++from random import Random
++
++from ...src.exp.mapper_optim.inputs import token_hash
++from ..e2e_inputs import check_tokenizers, render_qa_prompt, sha
++from .qasper_cohort import calibration_shingles, shingles, words
++
++DATASET = "hotpotqa_distractor_validation"
++DATA_SHA256 = "c20b638ca82b21d04fe12e14ff417ad05153d4d215a65de54497fca4e972f7c6"
++
++
++def load_hotpotqa_cohort(spec, reference, profile, template, tokenizers, seed):
++    from pyarrow.parquet import read_table
++
++    path = spec["path"]
++    if sha(path) != spec["sha256"]:
++        raise ValueError(f"HotpotQA distractor validation fingerprint differs at {path}")
++    check_tokenizers(template, tokenizers)
++    excluded = calibration_shingles(reference)
++    rows = read_table(path, columns=["id", "question", "answer", "context", "supporting_facts"]).to_pylist()
++    Random(seed).shuffle(rows)
++    minimum, maximum = profile["prefix_tokens"]
++    cohort, prompts, seen = [], [], set()
++    for row in rows:
++        question, answer = row["question"].strip(), row["answer"].strip()
++        if not question or not answer:
++            continue
++        data = row["context"]
++        passages = list(zip(data["title"], data["sentences"], strict=True))
++        by_title = dict(passages)
++        facts = row["supporting_facts"]
++        supports = list(zip(facts["title"], facts["sent_id"], strict=True))
++        if len(set(facts["title"])) < 2 or not all(
++            title in by_title and 0 <= index < len(by_title[title]) and by_title[title][index].strip()
++            for title, index in supports
++        ):
++            continue
++        context = "\n\n".join(f"[{title}]\n{''.join(sentences)}" for title, sentences in passages)
++        digest = sha256(context.encode()).hexdigest()
++        if digest in seen or any(part in excluded for part in shingles(words(context))):
++            continue
++        tokens, boundary = render_qa_prompt(context, question, template, tokenizers)
++        if not minimum <= boundary <= maximum:
++            continue
++        seen.add(digest)
++        cohort.append({
++            "dataset": DATASET, "group": DATASET, "paper_id": digest, "question_id": row["id"],
++            "document_sha256": digest, "token_sha256": token_hash(tokens),
++            "prompt_tokens": len(tokens), "source_prefix_tokens": boundary, "answers": [answer],
++        })
++        prompts.append((tokens, boundary))
++        if len(cohort) == profile["documents"]:
++            return cohort, prompts
++    raise ValueError(f"Found {len(cohort)} eligible HotpotQA questions; need {profile['documents']}")
+diff --git a/proposed/validation/serving_e2e.py b/proposed/validation/serving_e2e.py
+index 777191d..f2efe2f 100644
+--- a/proposed/validation/serving_e2e.py
++++ b/proposed/validation/serving_e2e.py
+@@ -150,7 +150,13 @@ def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
+     if template_revision != revision:
+         raise ValueError("Pinned reference Qwen tokenizer revision differs from the QA template")
+     template = AutoTokenizer.from_pretrained(template_path, local_files_only=True)
+-    if settings.get("evaluation_datasets") and load_runtime:
++    if hotpotqa := settings["profile"].get("hotpotqa"):
++        from .reuse_experiment.hotpotqa_cohort import load_hotpotqa_cohort
++
++        cohort, prompts = load_hotpotqa_cohort(
++            hotpotqa, old, settings["profile"], template, tokenizers, settings["seed"],
++        )
++    elif settings.get("evaluation_datasets") and load_runtime:
+         from .lora_transfer.replay import generalization_cohort
+ 
+         cohort, prompts = generalization_cohort(settings, old, template, tokenizers)

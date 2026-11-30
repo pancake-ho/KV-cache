@@ -134,7 +134,13 @@ def resolve_settings(config):
         if profile["longbench_documents_per_dataset"] < 1 or profile["qasper_documents"] < 1:
             raise ValueError("LoRA generalization requires positive cohort sizes")
         evaluation_datasets = [*longbench, QASPER_DATASET]
-    if profile.get("reuse_experiment") or evaluation_datasets:
+    if hotpotqa := profile.get("hotpotqa"):
+        dataset = Path(hotpotqa["path"])
+        if not dataset.is_file():
+            raise FileNotFoundError(f"Place HotpotQA distractor validation at {dataset}")
+        if sha(dataset) != hotpotqa["sha256"]:
+            raise ValueError(f"HotpotQA distractor validation fingerprint differs at {dataset}")
+    elif profile.get("reuse_experiment") or evaluation_datasets:
         dataset = Path(config.E2E_REUSE_DATASET).expanduser().resolve()
         if not dataset.is_file():
             raise FileNotFoundError(f"Place the QASPER test archive at {dataset}")
