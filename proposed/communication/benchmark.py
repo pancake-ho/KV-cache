@@ -10,6 +10,7 @@ from time import perf_counter
 from . import config
 from .metrics.netem import read_qdiscs
 from .metrics.record import write_row
+from .source_codec import QUESTIONS, select_cohort
 from .tx.lora_delta import LoRADeltaClient
 
 ROLES = ("source", "target")
@@ -32,7 +33,12 @@ def settings_for_run():
     profile = {**pilot, "scenarios": [case], "repeats": config.REPEATS, "lora_stage": "fit"}
     if config.MAIN_RUN is not None:
         profile["paper_run"] = config.MAIN_RUN
-    if config.DATASET == "hotpotqa":
+    if config.SOURCE_CODEC_DIAGNOSTIC:
+        profile.pop("reuse_experiment")
+        profile.update(documents=len(QUESTIONS), questions_per_document=1, new_tokens=8,
+                       source_codec_comparison={"reference_job": 225121, "codecs": ["bf16", "bitpack5"]})
+        case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
+    elif config.DATASET == "hotpotqa":
         from ..validation.reuse_experiment.hotpotqa_cohort import DATASET, DATA_SHA256
 
         if config.HOTPOTQA_QUESTIONS < 1:
@@ -53,7 +59,7 @@ def settings_for_run():
     return resolve_settings(serving)
 
 
-def paired_hit_traces(cross, target_model, target_adapter):
+def paired_hit_traces(cross, target_model, target_adapter, *, compare_source_codecs=False):
     """Use the same consumer prompt in each path and prime only the cache paths."""
     native, full = [], []
     for event in cross:
@@ -63,6 +69,8 @@ def paired_hit_traces(cross, target_model, target_adapter):
         else:
             native.append(replace(event, kind="same"))
             full.append(replace(event, kind="cold", prefix_request_id=None))
+    if compare_source_codecs:
+        return {"full": full, "cross_model_bf16": cross, "cross_model_bitpack5": cross}
     return {"full": full, "target_native": native, "cross_model": cross}
 
 
@@ -120,13 +128,16 @@ def evaluate(peers, output, report):
             or transformers.__version__ != old["options"]["expected_transformers"]):
         raise ValueError("QA dataset or runtime differs from calibration")
 
-    paired = "hotpotqa" in settings["profile"]
+    compare_source_codecs = config.SOURCE_CODEC_DIAGNOSTIC
+    paired = compare_source_codecs or "hotpotqa" in settings["profile"]
+    if compare_source_codecs:
+        old = {**old, "cohort": select_cohort(old["cohort"], settings["qa_report_sha256"])}
     write_row(report, {
         "kind": "settings", "serving": settings, "gpu": torch.cuda.get_device_name(device),
         **({"workload": "paired explicit cache priming; one QA per context"} if paired else {}),
         "netem_before": read_qdiscs(output, "before"),
         "scope": "one node; ES initiates trace; TCP carries hidden states and QKV deltas; "
-                 "TTFT starts at ES; bitpack5 stores cache on ES; fit and warmup excluded",
+                 "TTFT starts at ES; KV cache stays on ES; fit and warmup excluded",
     })
 
     started = perf_counter()
@@ -180,25 +191,35 @@ def evaluate(peers, output, report):
     mapper, _ = transfer_for("lora_fitted", settings, target, identities, snapshots, device)
     mapper_bytes = torch.cuda.memory_allocated(device) - model_bytes
     codec = KVBitpackCodec()
-    traces = paired_hit_traces(trace, pair[1], target) if paired else dict.fromkeys(METHODS, trace)
+    traces = (paired_hit_traces(trace, pair[1], target, compare_source_codecs=compare_source_codecs)
+              if paired else dict.fromkeys(METHODS, trace))
     methods = tuple(traces)
     replays = {name: [] for name in methods}
     expected_paths = {"full": "full_recompute", "target_native": "native_kv_hit",
-                      "cross_model": "cross_model_kv_hit"}
+                      "cross_model": "cross_model_kv_hit",
+                      "cross_model_bf16": "cross_model_kv_hit",
+                      "cross_model_bitpack5": "cross_model_kv_hit"}
 
     def replay(method, events, tokens):
         cache_policy = SemCachePrefixPolicy.name if method == "semcache" else "lru"
         kind = {"full": "full", "target_native": "exact"}.get(method, "lora_fitted")
         transfer = None if kind in {"full", "exact"} else mapper
-        return run_trace(runtime, kind, transfer, index,
-                         events, {**case, "cache_policy": cache_policy}, tokens, codec)
+        replay_case = {**case, "cache_policy": cache_policy}
+        replay_codec = codec
+        if method == "cross_model_bf16":
+            replay_case["codec"] = "raw"
+            replay_codec = None
+        return run_trace(runtime, kind, transfer, index, events, replay_case, tokens, replay_codec)
 
     with torch.inference_mode():
         cross = next(event for event in trace if event.kind == "cross")
         producer = next(event for event in trace if event.request.request_id == cross.prefix_request_id)
         warm = [producer, cross]
         if paired:
-            for method, events in paired_hit_traces(warm, pair[1], target).items():
+            warm_traces = paired_hit_traces(
+                warm, pair[1], target, compare_source_codecs=compare_source_codecs,
+            )
+            for method, events in warm_traces.items():
                 if replay(method, events, 2)[-1]["path"] != expected_paths[method]:
                     raise RuntimeError(f"Warmup did not exercise {method}")
         else:
@@ -238,6 +259,9 @@ def evaluate(peers, output, report):
                     row["producer_setup_ms"] = sum(
                         item["application_ms"] for item in rows if item["kind"] == "producer"
                     )
+                if compare_source_codecs:
+                    row["source_kv_codec"] = {"full": None, "cross_model_bf16": "bf16",
+                                              "cross_model_bitpack5": "bitpack5"}[method]
                 write_row(report, row)
                 replays[method].append(row)
                 print(f"{method} replay {round_id}: {wall:.1f} s", flush=True)

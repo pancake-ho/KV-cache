@@ -36,7 +36,16 @@ MAPPER_ARTIFACT = Path(
 # Select a fixed paper run per Slurm job, e.g. KV_TOP_ARCH_MAIN=quality:medqa:30.
 # Jobs inherit this value in every ES/UD process.
 MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
-if MAIN_RUN is not None:
+SOURCE_CODEC_DIAGNOSTIC = MAIN_RUN == "source-codec-225121"
+if SOURCE_CODEC_DIAGNOSTIC:
+    PAIR, ADAPTERS = "1.7b-4b", ("medqa_17b", "medqa")
+    QA_JOB = "222976"
+    REPAIR_FRACTION = 0.60
+    REPEATS = 2
+    NETEM_RATE = None
+    if MAPPER_ARTIFACT is None:
+        raise ValueError("Set MAPPER_ARTIFACT to the fitted Split-LoRA MedQA mapper")
+elif MAIN_RUN is not None:
     parts = MAIN_RUN.split(":")
     if (len(parts) != 3 or parts[0] not in {"quality", "link"}
             or parts[1] not in {"medqa", "medmcqa", "fpb"} or parts[2] not in {"30", "60"}):
