@@ -34,11 +34,17 @@ def settings_for_run():
     profile = {**pilot, "scenarios": [case], "repeats": config.REPEATS, "lora_stage": "fit"}
     if config.MAIN_RUN is not None:
         profile["paper_run"] = config.MAIN_RUN
-    if config.SOURCE_CODEC_DIAGNOSTIC:
+    if config.SOURCE_CODEC_DIAGNOSTIC or config.REPLAY_225121_QKV:
         profile.pop("reuse_experiment")
-        profile.update(documents=len(QUESTIONS), questions_per_document=1, new_tokens=8,
-                       source_codec_comparison={"reference_job": 225121, "codecs": ["bf16", "bitpack5"]})
+        profile.update(documents=len(QUESTIONS), questions_per_document=1, new_tokens=8)
         case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
+        if config.REPLAY_225121_QKV:
+            profile["reference_job"] = 225121
+            case["codec"] = config.REPLAY_225121_CODEC
+        else:
+            profile["source_codec_comparison"] = {
+                "reference_job": 225121, "codecs": ["bf16", "bitpack5"],
+            }
     elif config.DATASET == "hotpotqa":
         from ..validation.reuse_experiment.hotpotqa_cohort import DATASET, DATA_SHA256
 
@@ -90,7 +96,7 @@ def evaluate(peers, output, report):
     from ..src.cache.semcache_policy import SemCachePrefixPolicy
     from ..src.models.split_lora import SplitLoRARegistry, qkv_fingerprint
     from ..validation.e2e_inputs import artifact_manifest, qa_inputs, read, sha
-    from ..validation.e2e_workload import make_trace, summarize
+    from ..validation.e2e_workload import documents, make_trace, summarize
     from ..validation.lora_transfer.fit import fit
     from ..validation.lora_transfer.replay import transfer_for
     from ..validation.reuse_experiment.request_schedule import make_reuse_trace
@@ -130,16 +136,36 @@ def evaluate(peers, output, report):
         raise ValueError("QA dataset or runtime differs from calibration")
 
     compare_source_codecs = config.SOURCE_CODEC_DIAGNOSTIC
-    paired = compare_source_codecs or "hotpotqa" in settings["profile"]
-    if compare_source_codecs:
-        old = {**old, "cohort": select_cohort(old["cohort"], settings["qa_report_sha256"])}
-    write_row(report, {
-        "kind": "settings", "serving": settings, "gpu": torch.cuda.get_device_name(device),
-        **({"workload": "paired explicit cache priming; one QA per context"} if paired else {}),
-        "netem_before": read_qdiscs(output, "before"),
-        "scope": "one node; ES initiates trace; TCP carries hidden states and QKV deltas; "
-                 "TTFT starts at ES; KV cache stays on ES; fit and warmup excluded",
-    })
+    frozen_cohort = compare_source_codecs or config.REPLAY_225121_QKV
+    paired = frozen_cohort or "hotpotqa" in settings["profile"]
+    if frozen_cohort:
+        cohort = old["cohort"]
+        selected = select_cohort(cohort, settings["qa_report_sha256"])
+        limit = config.REPLAY_225121_MAX_QUESTIONS
+        if limit is not None:
+            # BF16 uses two bytes per element for each of K and V.
+            bytes_per_token = max(
+                model["layers"] * model["heads"] * model["width"] * 4
+                for model in settings["models"].values()
+            )
+            max_prefix = (config.CACHE_MIB << 20) // bytes_per_token
+            used = {row["document_sha256"] for row in selected}
+            candidates = [
+                row for row in cohort
+                if row["document_sha256"] not in used
+                and row["source_prefix_tokens"] <= max_prefix
+            ]
+            count = min(limit - len(selected), len(candidates))
+            if count < 1:
+                raise ValueError("No additional LongBench questions fit the BF16 cache")
+            selected.extend(
+                row for row, _ in documents(
+                    candidates, [None] * len(candidates), count, settings["seed"],
+                )
+            )
+            settings["profile"]["documents"] = len(selected)
+            print(f"LongBench QA: {len(selected)} questions ({count} added)", flush=True)
+        old = {**old, "cohort": selected}
 
     started = perf_counter()
     if config.MAPPER_ARTIFACT is None:
@@ -206,7 +232,7 @@ def evaluate(peers, output, report):
         kind = {"full": "full", "target_native": "exact"}.get(method, "lora_fitted")
         transfer = None if kind in {"full", "exact"} else mapper
         replay_case = {**case, "cache_policy": cache_policy}
-        replay_codec = codec
+        replay_codec = None if replay_case["codec"] == "raw" else codec
         if method == "cross_model_bf16":
             replay_case["codec"] = "raw"
             replay_codec = None

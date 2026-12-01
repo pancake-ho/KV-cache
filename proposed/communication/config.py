@@ -49,6 +49,9 @@ MEDQA_QKV_MAPPER_ARTIFACT = None  # Set to this pair's artifact after fitting.
 # Jobs inherit this value in every ES/UD process.
 MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
 SOURCE_CODEC_DIAGNOSTIC = MAIN_RUN == "source-codec-225121"
+REPLAY_225121_QKV = MAIN_RUN in {"replay-225121-qkv", "replay-225121-qkv-expanded"}
+REPLAY_225121_MAX_QUESTIONS = 32 if MAIN_RUN == "replay-225121-qkv-expanded" else None
+
 if SOURCE_CODEC_DIAGNOSTIC:
     PAIR, ADAPTERS = "1.7b-4b", ("medqa_17b", "medqa")
     QA_JOB = "222976"
@@ -57,6 +60,20 @@ if SOURCE_CODEC_DIAGNOSTIC:
     NETEM_RATE = None
     if MAPPER_ARTIFACT is None:
         raise ValueError("Set MAPPER_ARTIFACT to the fitted Split-LoRA MedQA mapper")
+
+elif REPLAY_225121_QKV:
+    ADAPTERS = MEDQA_QKV_ADAPTERS
+    MAPPER_ARTIFACT = Path(
+        "/data/surt321/repos/lab/kv_cache/results/e2e/"
+        "ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
+    )
+    REPAIR_FRACTION = 0.60
+    REPEATS = 3
+    NETEM_RATE = None
+    REPLAY_225121_CODEC = getenv("KV_TOP_REPLAY_CODEC", "raw")
+    if REPLAY_225121_CODEC not in {"raw", "bitpack5"}:
+        raise ValueError("KV_TOP_REPLAY_CODEC must be raw or bitpack5")
+
 elif MAIN_RUN is not None:
     paper_adapters = {
         "medqa": ("medqa_17b", "medqa"),
