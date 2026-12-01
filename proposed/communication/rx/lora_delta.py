@@ -3,7 +3,6 @@ import socket
 import sys
 
 from ...src.models.split_lora import KEY, QKV, read_qkv_fixture
-from ...validation.config import MULTI_USER_ADAPTERS
 from .. import config
 from ..protocol import MAX_BYTES, QKV_REQUEST
 from ..tx.transport import connect_to_es, send_frame
@@ -22,7 +21,7 @@ def serve(peer, adapter):
     from torch.nn.functional import linear
 
     torch.set_num_threads(2)
-    model, _, directory = MULTI_USER_ADAPTERS[adapter]
+    model, _, directory = config.ADAPTER_CHECKPOINTS[adapter]
     cfg, checkpoint, fingerprint = read_qkv_fixture(directory, model)
     scale = cfg["lora_alpha"] / cfg["r"]
     weights = {KEY.search(key).groups(): tensor.float() for key, tensor in checkpoint.items()}

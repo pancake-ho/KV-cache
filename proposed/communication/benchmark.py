@@ -25,6 +25,7 @@ def settings_for_run():
     serving.E2E_QA_JOB = config.QA_JOB
     if config.QA_REPORT is not None:
         serving.E2E_QA_REPORT = config.QA_REPORT
+    serving.MULTI_USER_ADAPTERS = config.ADAPTER_CHECKPOINTS
     serving.E2E_LORA_SOURCE_ADAPTER, target = config.ADAPTERS
     serving.E2E_LORA_TARGET_ADAPTERS = (target,)
     serving.E2E_REPAIR_FRACTION = config.REPAIR_FRACTION
