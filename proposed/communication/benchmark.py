@@ -199,8 +199,12 @@ def evaluate(peers, output, report):
             settings, qa, old, device, load_runtime=False,
         )
         fit_report = {}
-        fit(settings, fit_report, output / "mapper_fit.json", device, fit_prompts, fit_cohort,
-            model_context=activate_calibration, source_kv_codec="bitpack5")
+        fit_settings = {
+         **settings,
+         "lora_routes": {target: {role: route[role] for role in ROLES}},
+        }
+        fit(fit_settings, fit_report, output / "mapper_fit.json", device, fit_prompts, fit_cohort,
+         model_context=activate_calibration, source_kv_codec="bitpack5")
         refitted_artifact = output / "lora_artifacts" / target
         refitted_route = {
             **route, "artifact": str(refitted_artifact),
@@ -268,7 +272,10 @@ def evaluate(peers, output, report):
             return None
         selected_route = refitted_route if fitted_codec == "bitpack5" else route
         fitted_settings = {**settings, "lora_routes": {target: selected_route}}
-        return transfer_for("lora_fitted", fitted_settings, target, identities, snapshots, device)[0]
+        transfer, _ = transfer_for("lora_fitted", fitted_settings, target, identities, snapshots, device)
+        if method == "cross_model_target_bitpack5":
+            transfer.mapper = codec_study.MappedTargetBitpack(transfer.mapper, codec)
+        return transfer
 
     def replay(method, events, tokens, active_mapper):
         if study:

@@ -13,6 +13,7 @@ METHODS = {
     "cross_model_bf16": ("cross_model", "raw", "raw"),
     "cross_model_bitpack5": ("cross_model", "bitpack5", "raw"),
     "cross_model_bitpack5_refit": ("cross_model", "bitpack5", "bitpack5"),
+    "cross_model_target_bitpack5": ("cross_model", "raw", "raw"),
 }
 
 
@@ -23,6 +24,8 @@ def paired_metrics(replays, seed):
         ("cross_model_bitpack5", "cross_model_bf16"),
         ("cross_model_bitpack5_refit", "cross_model_bitpack5"),
         ("cross_model_bitpack5_refit", "full"),
+        ("cross_model_target_bitpack5", "cross_model_bf16"),
+        ("cross_model_target_bitpack5", "cross_model_bitpack5"),
     )
     values = {}
     for candidate, baseline in pairs:
@@ -64,3 +67,21 @@ def entry_bytes_p50(replays):
         if row["kind"] == "producer" and row["cache_policy_metrics"]["admission"] == "stored"
     ]
     return median(sizes) if sizes else None
+
+class MappedTargetBitpack:
+    def __init__(self, mapper, codec):
+        self.mapper = mapper
+        self.codec = codec
+
+    def map_prefix(self, layers, prefix_ids, *, source_model, target_model):
+        return self.mapper.map_prefix(
+            layers, prefix_ids, source_model=source_model, target_model=target_model,
+            transfer_prefix=self.round_trip,
+        )
+
+    def round_trip(self, mapped, positions):
+        from transformers import DynamicCache
+
+        packed = self.codec.encode(mapped.to_legacy_cache())
+        decoded = self.codec.decode(packed)
+        return DynamicCache.from_legacy_cache(decoded), positions
