@@ -135,8 +135,8 @@ def train_one_adapter(
         )
 
     print(
-        "[MODEL] Loading fresh "
-        "Qwen3-4B BF16 base..."
+        f"[MODEL] Loading {model_cfg['model_id']} "
+        f"at {model_cfg.get('revision', 'main')} ({model_cfg['dtype']})"
     )
 
     model = load_base_model(
@@ -433,7 +433,7 @@ def train_one_adapter(
         f"[PASS] {dataset_name}"
     )
 
-    # Free the 4B model before loading the next adapter.
+    # Free the model before loading the next adapter.
     del trainer
     del model
 

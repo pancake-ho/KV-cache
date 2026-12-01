@@ -1,0 +1,17 @@
+phase3c:
+  model_config: "configs/model.yaml"
+  lora_config: "configs/lora_qkv.yaml"
+  base_train_config: "configs/train.yaml"
+
+  dataset_root: "/data/$USER/datasets/lora_exp/cross_domain_v1"
+  adapter_output_root: "/data/$USER/models/lora_exp/phase3c_qwen3_qkv_medqa_seed2026/job_${SLURM_JOB_ID}"
+
+  seed: 2026
+  sequence_length: 512
+  validation_blocks: 32
+  gradient_accumulation_steps: 8
+
+  datasets:
+    medqa:
+      domain: "medical"
+      task: "closed_qa"
