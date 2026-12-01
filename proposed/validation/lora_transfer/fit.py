@@ -50,7 +50,7 @@ def calibration_inputs(settings, prompts, cohort):
 
 
 def adapter_trace(identity, examples, scratch, *, role, endpoint, stride, device,
-                  model_context=None):
+                  model_context=None, cache_transform=None):
     import torch
 
     def activate(model):
@@ -59,17 +59,28 @@ def adapter_trace(identity, examples, scratch, *, role, endpoint, stride, device
         return active_model(model, endpoint, identity.revision)
 
     return collect(identity, examples, scratch, role=role, stride=stride,
-                   device=device, dtype=torch.bfloat16, model_context=activate)
+                   device=device, dtype=torch.bfloat16, model_context=activate,
+                   cache_transform=cache_transform)
 
 
-def fit(settings, report, output, device, prompts, cohort, *, model_context=None):
+def fit(settings, report, output, device, prompts, cohort, *, model_context=None,
+        source_kv_codec="raw"):
     import torch
 
     base, spec, examples_file, examples, local_models = calibration_inputs(settings, prompts, cohort)
+    cache_transform = None
+    if source_kv_codec == "bitpack5":
+        from ...src.cache.kv_bitpack import KVBitpackCodec
+
+        def cache_transform(layers):
+            return KVBitpackCodec.decode(KVBitpackCodec.encode(layers))
+    elif source_kv_codec != "raw":
+        raise ValueError(f"Unsupported calibration source KV codec: {source_kv_codec}")
 
     def trace(role, endpoint, scratch):
         return adapter_trace(local_models[role], examples, scratch, role=role, endpoint=endpoint,
-                             stride=spec["stride"], device=device, model_context=model_context)
+                             stride=spec["stride"], device=device, model_context=model_context,
+                             cache_transform=cache_transform if role == "source" else None)
 
     report["fitted_routes"] = {}
     output_root = output.parent / "lora_artifacts"
@@ -85,6 +96,8 @@ def fit(settings, report, output, device, prompts, cohort, *, model_context=None
                 target = trace("target", route["target"], Path(target_scratch) / "trace")
                 fit_layers(source, target, artifact,
                            settings={**spec, "lora_route": route,
+                                     **({"source_kv_codec": source_kv_codec}
+                                        if cache_transform is not None else {}),
                                      "fit_examples_sha256": sha(examples_file),
                                      "base_metadata_sha256": sha(base / "calibration.json")},
                            device=device, fit_dtype=getattr(torch, spec["fit_dtype"]),

@@ -44,6 +44,7 @@ ADAPTER_CHECKPOINTS = {
 }
 MEDQA_QKV_MAPPER_ARTIFACT = None  # Set to this pair's artifact after fitting.
 
+PAPER_CODEC_RUN = "paper-codec-study-hotpotqa"
 
 # Select a fixed paper run per Slurm job, e.g. KV_TOP_ARCH_MAIN=quality:medqa:30.
 # Jobs inherit this value in every ES/UD process.
@@ -74,7 +75,7 @@ elif REPLAY_225121_QKV:
     if REPLAY_225121_CODEC not in {"raw", "bitpack5"}:
         raise ValueError("KV_TOP_REPLAY_CODEC must be raw or bitpack5")
 
-elif MAIN_RUN is not None:
+elif MAIN_RUN not in {None, PAPER_CODEC_RUN}:
     paper_adapters = {
         "medqa": ("medqa_17b", "medqa"),
         "medmcqa": ("medqa_17b", "medmcqa"),
@@ -96,3 +97,18 @@ elif MAIN_RUN is not None:
     HOTPOTQA_QUESTIONS = 100 if experiment == "quality" else 20
     NETEM_RATE = None if experiment == "quality" else "100mbit"
     REPEATS = 1 if experiment == "quality" else 2
+
+PAPER_CODEC_STUDY = MAIN_RUN == PAPER_CODEC_RUN
+if PAPER_CODEC_STUDY:
+    DATASET = "hotpotqa"
+    HOTPOTQA_QUESTIONS = 200
+    HOTPOTQA_SKIP = 108  # Earlier pilot 8 and 100-question run.
+    PAPER_CODEC_NEW_TOKENS = 32
+    ADAPTERS = MEDQA_QKV_ADAPTERS
+    MAPPER_ARTIFACT = Path("/data") / getuser() / (
+        "repos/lab/kv_cache/results/e2e/ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
+    )
+    CACHE_MIB = 512
+    REPAIR_FRACTION = 0.60
+    REPEATS = 2
+    NETEM_RATE = None

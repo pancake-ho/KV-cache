@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from safetensors.torch import save_file
+from transformers import DynamicCache
 from xmodel_kv.store import ActivationMetadata, ActivationStore
 
 from .cache import legacy_cache, unrotate_rows, prefill
@@ -31,7 +32,7 @@ class Trace:
 @torch.inference_mode()
 def collect(identity: ModelIdentity, examples: list[dict], root: Path, *,
             role: str, stride: int, device: torch.device, dtype: torch.dtype,
-            capture_factory=None, model_context=None) -> Trace:
+            capture_factory=None, model_context=None, cache_transform=None) -> Trace:
     length = len(examples[0]["ids"])
     positions = torch.arange(0, length, stride, device=device)
     count = len(examples) * len(positions)
@@ -57,6 +58,8 @@ def collect(identity: ModelIdentity, examples: list[dict], root: Path, *,
             for index, example in enumerate(examples):
                 ids = torch.tensor([example["ids"]], dtype=torch.long, device=device)
                 cache = prefill(active, ids)
+                if cache_transform is not None:
+                    cache = DynamicCache.from_legacy_cache(cache_transform(legacy_cache(cache)))
                 start = index * len(positions)
                 rows = slice(start, start + len(positions))
                 for layer, (key, value) in enumerate(unrotate_rows(active, cache)):
