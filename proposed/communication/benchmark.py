@@ -65,6 +65,9 @@ def settings_for_run():
                 "requests_per_question": config.CACHE_REUSE_REQUESTS,
                 "pressure_window": config.CACHE_REUSE_WINDOW,
                 "capacities_mib": config.CACHE_REUSE_CAPACITIES_MIB,
+                **({"native_only": True} if config.PAPER_NATIVE else {}),
+                **({"upload_reuse": True, "upload_rate": config.KV_REUSE_RATE,
+                    "upload_port": config.KV_REUSE_PORT} if config.PAPER_UPLOAD_REUSE else {}),
                 **({"compare_bf16": True, "bf16_artifact": str(config.CAPACITY_BF16_ARTIFACT)}
                    if config.PAPER_CAPACITY else {}),
             })
@@ -103,7 +106,7 @@ def paired_hit_traces(cross, target_model, target_adapter, *, compare_source_cod
     return {"full": full, "target_native": native, "cross_model": cross}
 
 
-def evaluate(peers, output, report):
+def evaluate(peers, output, report, *, upload_peer=None):
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       TOKENIZERS_PARALLELISM="false")
     settings = settings_for_run()
@@ -112,7 +115,9 @@ def evaluate(peers, output, report):
     diagnostic = settings["profile"].get("quality_diagnostic")
     stop_at_eos = bool(cache_reuse or diagnostic)
     pressure_arms = cache_reuse_study.pressure_arms(cache_reuse) if cache_reuse else {}
-    capacity_study = bool(cache_reuse and cache_reuse.get("compare_bf16"))
+    native_only = config.PAPER_NATIVE
+    upload_reuse = config.PAPER_UPLOAD_REUSE
+    capacity_study = bool(cache_reuse and (cache_reuse.get("compare_bf16") or native_only or upload_reuse))
     sys.path[:0] = [str(Path(settings["semcache_root"]) / "src"),
                    str(Path(settings["repo"]["path"]) / "baseline/crosskv/src")]
 
@@ -236,7 +241,9 @@ def evaluate(peers, output, report):
                          if cache_reuse else "paired single QA per prefix; repair100 on probe IDs only"),
             "stop_at_eos": stop_at_eos,
             **({"clock_snapshot": clock_snapshot()} if capacity_study else {}),
-            "scope": "ES GPU cache, UD CPU LoRA delta over TCP, single host",
+            "scope": ("UD prefill and packed TCP upload for the uploaded arm; 4B serving and cache "
+                      "on ES with remote CPU LoRA; one host and shared GPU"
+                      if upload_reuse else "ES GPU cache, UD CPU LoRA delta over TCP, single host"),
         })
     write_row(report, {"kind": "mapper", "artifact": str(artifact),
                        "preparation_seconds": perf_counter() - started})
@@ -313,11 +320,17 @@ def evaluate(peers, output, report):
     if not (study or stop_at_eos):
         mapper, _ = transfer_for("lora_fitted", settings, target, identities, snapshots, device)
     codec = KVBitpackCodec()
+    upload_prime = None
+    if upload_reuse:
+        from .rx.kv_reuse import UploadedPrefix
+        upload_prime = UploadedPrefix(upload_peer, route["source"], identities[0], device)
     traces = (paired_hit_traces(trace, pair[1], target, compare_source_codecs=compare_source_codecs)
               if paired else dict.fromkeys(METHODS, trace))
     if study:
         traces = {name: traces[method[0]] for name, method in codec_study.METHODS.items()}
-    if cache_reuse:
+    if native_only:
+        traces = {"target_native_4096mib": traces["target_native"]}
+    elif cache_reuse:
         traces = {name: traces["full"] if name == "full" else trace for name in pressure_arms}
     if diagnostic:
         traces = quality_diagnostic.build_traces(traces, probe_ids)
@@ -333,6 +346,8 @@ def evaluate(peers, output, report):
                                for name, method in codec_study.METHODS.items()})
     if cache_reuse:
         expected_paths.update({name: "cross_model_kv_hit" for name in pressure_arms if name != "full"})
+    if native_only:
+        expected_paths["target_native_4096mib"] = "native_kv_hit"
     if diagnostic:
         expected_paths["target_native_bf16"] = "native_kv_hit"
         expected_paths.update({name: "cross_model_kv_hit" for name in diagnostic["repair_fractions"]})
@@ -348,7 +363,7 @@ def evaluate(peers, output, report):
             return transfer_for("lora_fitted", repaired, target, identities, snapshots, device)[0]
         if cache_reuse:
             storage_codec, _ = pressure_arms[method]
-            if storage_codec is None:
+            if storage_codec is None or native_only:
                 return None
             selected = ({**settings, "lora_routes": {target: bf16_route}}
                         if storage_codec == "raw" else settings)
@@ -379,8 +394,15 @@ def evaluate(peers, output, report):
                 "record_resident_entries": capacity_study,
             }
             active_codec = codec if storage_codec == "bitpack5" else None
-            return run_trace(runtime, "lora_fitted", active_mapper, index, events, replay_case, tokens,
-                             active_codec, stop_at_eos=True)
+            prime = upload_prime if method == "uploaded_cross_model_4096mib" else None
+            kind = "exact" if native_only else "lora_fitted"
+            rows = run_trace(runtime, kind, active_mapper, index, events, replay_case, tokens,
+                             active_codec, stop_at_eos=True, prime_source=prime)
+            if prime is not None and any(row["path"] != "cross_model_kv_hit"
+                                         for row, event in zip(rows, events, strict=True)
+                                         if event.kind != "producer"):
+                raise RuntimeError("A target query did not hit its uploaded source prefix")
+            return rows
         if study:
             trace_name, stored_codec, _ = codec_study.METHODS[method]
             kind = {"full": "full", "target_native": "exact"}.get(trace_name, "lora_fitted")
@@ -410,7 +432,9 @@ def evaluate(peers, output, report):
             if study:
                 warm_traces = {name: warm_traces[method[0]]
                                for name, method in codec_study.METHODS.items()}
-            if cache_reuse:
+            if native_only:
+                warm_traces = {"target_native_4096mib": warm_traces["target_native"]}
+            elif cache_reuse:
                 warm_traces = {name: warm_traces["full"] if name == "full" else warm
                                for name in pressure_arms}
             if diagnostic:
@@ -481,8 +505,9 @@ def evaluate(peers, output, report):
                     if capacity_study:
                         row["clock_snapshot_before"] = clocks_before
                         row["clock_snapshot_after"] = clock_snapshot()
-                        row["repair_fraction"] = settings["repair_fraction"] if method != "full" else None
-                    row["mapper_fit_codec"] = row["kv_codec"]
+                        row["repair_fraction"] = (settings["repair_fraction"]
+                                                  if method != "full" and not native_only else None)
+                    row["mapper_fit_codec"] = None if native_only else row["kv_codec"]
                 if diagnostic:
                     row["repair_fraction"] = diagnostic["repair_fractions"].get(method)
                     row["kv_codec"] = ("raw" if method in {"target_native_bf16", quality_diagnostic.BF16_REPAIR}
@@ -496,7 +521,7 @@ def evaluate(peers, output, report):
     results = {}
     for method, rows in replays.items():
         capacity = pressure_arms[method][1] if cache_reuse else config.CACHE_MIB
-        summarize_trace = not paired or (cache_reuse and capacity is not None)
+        summarize_trace = not paired or (cache_reuse and capacity is not None and not native_only)
         entry, _ = summarize(
             rows, trace=traces[method] if summarize_trace else None,
             cache_capacity_bytes=None if capacity is None else capacity << 20,
@@ -518,6 +543,8 @@ def main(output):
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.create_server((config.ES_IP, config.PORT + i)))
                      for i in range(len(ROLES))]
+        upload_listener = (stack.enter_context(socket.create_server((config.ES_IP, config.KV_REUSE_PORT)))
+                           if config.PAPER_UPLOAD_REUSE else None)
         peers = []
         for listener in listeners:
             listener.settimeout(config.SOCKET_TIMEOUT)
@@ -527,8 +554,20 @@ def main(output):
                 raise ValueError(f"Unexpected UD peer {address[0]}")
             peer.settimeout(config.SOCKET_TIMEOUT)
             peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        upload_peer = None
+        if upload_listener is not None:
+            upload_listener.settimeout(config.SOCKET_TIMEOUT)
+            connection, address = upload_listener.accept()
+            upload_peer = stack.enter_context(connection)
+            if address[0] != config.UD_IP:
+                raise ValueError(f"Unexpected KV sender {address[0]}")
+            upload_peer.settimeout(config.SOCKET_TIMEOUT)
+            upload_peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with (output / "report.jsonl").open("x", encoding="utf-8") as report:
-            evaluate(peers, output, report)
+            evaluate(peers, output, report, upload_peer=upload_peer)
+        if upload_peer is not None:
+            from .rx.kv_upload import send_control
+            send_control(upload_peer, None)
 
 
 if __name__ == "__main__":

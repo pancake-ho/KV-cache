@@ -8,6 +8,14 @@ from ..validation.reuse_experiment.request_schedule import make_reuse_trace
 
 def pressure_arms(spec):
     """Return method -> (storage/fit codec, cache budget in MiB)."""
+    if spec.get("native_only"):
+        return {"target_native_4096mib": ("bitpack5", 4096)}
+    if spec.get("upload_reuse"):
+        return {
+            "full": (None, None),
+            "cross_model_4096mib": ("bitpack5", 4096),
+            "uploaded_cross_model_4096mib": ("bitpack5", 4096),
+        }
     arms = {"full": (None, None)}
     for mib in spec["capacities_mib"]:
         if spec.get("compare_bf16"):
@@ -32,6 +40,17 @@ def make_pressure_trace(selected, tokenizer, pair, case, spec, seed):
 
 
 def summarize_pressure(entry, replays, trace, capacity_mib):
+    uploads = [item["source_upload"] for replay in replays for item in replay["requests"]
+               if "source_upload" in item]
+    if uploads:
+        entry["source_upload"] = {
+            "objects": len(uploads), "payload_bytes": sum(item["payload_bytes"] for item in uploads),
+            **{key: distribution([item[key] for item in uploads]) for key in (
+                "ud_prefill_ms", "ud_encode_ms", "es_receive_ms", "es_gpu_stage_ms", "payload_receive_mbps",
+                "es_admit_ms", "source_ready_ms",
+            )},
+        }
+
     queries = [event for event in trace if event.kind != "producer"]
     targets = len(queries)
     entry.update(
@@ -69,7 +88,7 @@ def summarize_pressure(entry, replays, trace, capacity_mib):
                 )},
                 "f1": mean(q["f1"] for q in rows),
             }
-    for path in ("cross_model_kv_hit", "miss_recompute"):
+    for path in ("cross_model_kv_hit", "native_kv_hit", "miss_recompute"):
         times = [request["ttft_ms"] for row in replays for request in row["requests"]
                  if request["kind"] != "producer" and request["path"] == path]
         if times:

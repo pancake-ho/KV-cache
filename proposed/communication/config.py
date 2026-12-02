@@ -21,6 +21,8 @@ NETEM_RATE = "100mbit"
 NAMESPACE_COMMAND = ("ip", "netns", "exec")
 PORT = 38197
 SOCKET_TIMEOUT = 300
+KV_REUSE_PORT = PORT + 2
+KV_REUSE_RATE = "100mbit"
 
 PAIR = "1.7b-4b"
 QA_JOB = "222976"
@@ -47,13 +49,19 @@ MEDQA_QKV_MAPPER_ARTIFACT = None  # Set to this pair's artifact after fitting.
 PAPER_CODEC_RUN = "paper-codec-study-hotpotqa"
 PAPER_CACHE_REUSE_RUN = "paper-cache-reuse-hotpotqa"
 PAPER_CAPACITY_RUN = "paper-cache-capacity-hotpotqa"
+PAPER_NATIVE_RUN = "paper-target-native-hotpotqa"
+PAPER_UPLOAD_REUSE_RUN = "paper-upload-reuse-hotpotqa"
 PAPER_QUALITY_DIAGNOSTIC_RUN = "paper-quality-diagnostic-hotpotqa"
 
 # Select a fixed paper run per Slurm job, e.g. KV_TOP_ARCH_MAIN=quality:medqa:30.
 # Jobs inherit this value in every ES/UD process.
 MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
 PAPER_CAPACITY = MAIN_RUN == PAPER_CAPACITY_RUN
-PAPER_CACHE_REUSE = MAIN_RUN in {PAPER_CACHE_REUSE_RUN, PAPER_CAPACITY_RUN}
+PAPER_NATIVE = MAIN_RUN == PAPER_NATIVE_RUN
+PAPER_UPLOAD_REUSE = MAIN_RUN == PAPER_UPLOAD_REUSE_RUN
+PAPER_CACHE_REUSE = MAIN_RUN in {
+    PAPER_CACHE_REUSE_RUN, PAPER_CAPACITY_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN,
+}
 PAPER_QUALITY_DIAGNOSTIC = MAIN_RUN == PAPER_QUALITY_DIAGNOSTIC_RUN
 SOURCE_CODEC_DIAGNOSTIC = MAIN_RUN == "source-codec-225121"
 REPLAY_225121_QKV = MAIN_RUN in {"replay-225121-qkv", "replay-225121-qkv-expanded"}
@@ -82,7 +90,7 @@ elif REPLAY_225121_QKV:
         raise ValueError("KV_TOP_REPLAY_CODEC must be raw or bitpack5")
 
 elif MAIN_RUN not in {None, PAPER_CODEC_RUN, PAPER_CACHE_REUSE_RUN, PAPER_CAPACITY_RUN,
-                      PAPER_QUALITY_DIAGNOSTIC_RUN}:
+                      PAPER_QUALITY_DIAGNOSTIC_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN}:
     paper_adapters = {
         "medqa": ("medqa_17b", "medqa"),
         "medmcqa": ("medqa_17b", "medmcqa"),
@@ -135,6 +143,16 @@ if PAPER_CAPACITY:
         "repos/lab/kv_cache/results/e2e/"
         "ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
     )
+
+if PAPER_NATIVE or PAPER_UPLOAD_REUSE:
+    CACHE_REUSE_CAPACITIES_MIB = (4096,)
+    REPEATS = 1
+    REPAIR_FRACTION = 0.80
+    HOTPOTQA_QUESTIONS = 64
+    if PAPER_UPLOAD_REUSE:
+        HOTPOTQA_QUESTIONS = 8
+        CACHE_REUSE_REQUESTS = 2
+        CACHE_REUSE_WINDOW = 8
 
 if PAPER_QUALITY_DIAGNOSTIC:
     HOTPOTQA_QUESTIONS = 200  # Reconstruct the exact evaluation pool from job 225966.

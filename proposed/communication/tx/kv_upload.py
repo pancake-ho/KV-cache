@@ -39,7 +39,7 @@ def choose_prefixes(tokenizer, count):
     raise ValueError(f"Found only {len(selected)} HotpotQA prefixes in the requested token range")
 
 
-def upload(peer, layers, codec):
+def upload(peer, layers, codec, *, object_metadata=None):
     started = perf_counter()
     timings = {}
     chunks, layout, packed = encode_kv(layers, codec, None, timings=timings)
@@ -50,6 +50,7 @@ def upload(peer, layers, codec):
     if size != expected:
         raise RuntimeError(f"Serialized KV size {size} differs from {expected}")
     send_control(peer, {
+        **({"object": object_metadata, "encode_ms": timings["encode_ms"]} if object_metadata else {}),
         "codec": "bitpack5" if codec else "bf16",
         "chunk_bytes": sizes,
         "wire_layout": [(list(shape), str(dtype)) for shape, dtype, _ in layout],

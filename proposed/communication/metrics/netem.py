@@ -36,6 +36,13 @@ def finalize_network_report(output):
     if summary.get("kind") != "summary":
         raise RuntimeError("Expected completed benchmark summary before adding qdisc counters")
     summary.update(netem_after=after, netem_egress_bytes_delta=delta)
+    if any(qdisc.get("kind") == "prio" and qdisc.get("root") for qdisc in before.get("ud", [])):
+        leaves = {}
+        for handle, name in (("10:", "kv_tcp"), ("20:", "other_tcp")):
+            start = next(qdisc["bytes"] for qdisc in before["ud"] if qdisc.get("handle") == handle)
+            end = next(qdisc["bytes"] for qdisc in after["ud"] if qdisc.get("handle") == handle)
+            leaves[name] = end - start
+        summary["ud_qdisc_egress_bytes_delta"] = leaves
     rows[-1] = json.dumps(summary, ensure_ascii=False)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output, delete=False) as temporary:
         path = Path(temporary.name)

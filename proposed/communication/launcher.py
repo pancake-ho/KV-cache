@@ -43,6 +43,9 @@ def main():
             ud = namespace_command(config.UD_NAMESPACE, "rx.lora_delta",
                                    adapter, config.PORT + index)
             workers.append(subprocess.Popen(ud, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}))
+        if config.PAPER_UPLOAD_REUSE:
+            sender = namespace_command(config.UD_NAMESPACE, "tx.kv_reuse")
+            workers.append(subprocess.Popen(sender))
         if workers[0].wait():
             raise subprocess.CalledProcessError(workers[0].returncode, es)
         for worker in workers[1:]:

@@ -55,7 +55,7 @@ def load_transfer(method, settings, identities, snapshots, target, device):
 
 
 def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec, *,
-              collect_mapping_metrics=False, stop_at_eos=False):
+              collect_mapping_metrics=False, stop_at_eos=False, prime_source=None):
     policy_name = case.get("cache_policy", "lru")
     policy = None
     if policy_name != "lru" and method != "full":
@@ -77,7 +77,10 @@ def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec,
         if "reuse_count" in case:
             before_bytes = cache.bytes if cache is not None else 0
             before_evictions = cache.evictions if cache is not None else 0
-        row = engine.serve(event.request, 1 if event.kind == "producer" else budget)
+        if prime_source is not None and event.kind == "producer":
+            row = prime_source(cache, event.request)
+        else:
+            row = engine.serve(event.request, 1 if event.kind == "producer" else budget)
         route_check(event, row, method)
         if "reuse_count" in case:
             row["resident_kv_bytes_before"] = before_bytes
