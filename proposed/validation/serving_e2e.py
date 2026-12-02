@@ -92,7 +92,7 @@ def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec,
     return rows
 
 
-def add_quality(rows, trace, tokenizer, eos):
+def add_quality(rows, trace, tokenizer, eos, *, score=score_answer):
     for row, event in zip(rows, trace, strict=True):
         row.update(kind=event.kind, group=event.document["group"],
                    document_sha256=event.document["document_sha256"],
@@ -104,7 +104,7 @@ def add_quality(rows, trace, tokenizer, eos):
             ids = row["generated_ids"]
             length = next((i for i, token in enumerate(ids) if token in eos), len(ids))
             text = tokenizer.decode(ids[:length], skip_special_tokens=True)
-            row.update(answer=text, **score_answer(text, event.document["answers"]))
+            row.update(answer=text, **score(text, event.document["answers"]))
 
 
 def pilot_check(rows, method):
@@ -159,7 +159,13 @@ def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
     if template_revision != revision:
         raise ValueError("Pinned reference Qwen tokenizer revision differs from the QA template")
     template = AutoTokenizer.from_pretrained(template_path, local_files_only=True)
-    if hotpotqa := settings["profile"].get("hotpotqa"):
+    if arc := settings["profile"].get("arc_challenge"):
+        from .reuse_experiment.arc_cohort import load_arc_cohort
+
+        cohort, prompts = load_arc_cohort(
+            arc, old, settings["profile"]["documents"], template, tokenizers, settings["seed"],
+        )
+    elif hotpotqa := settings["profile"].get("hotpotqa"):
         from .reuse_experiment.hotpotqa_cohort import load_hotpotqa_cohort
 
         cohort, prompts = load_hotpotqa_cohort(

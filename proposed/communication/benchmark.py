@@ -61,16 +61,6 @@ def settings_for_run():
             profile.update(new_tokens=config.PAPER_CODEC_NEW_TOKENS, codec_study=codec_study.METHODS)
             profile["hotpotqa"]["pool_size"] = config.HOTPOTQA_QUESTIONS
         elif config.PAPER_CACHE_REUSE:
-            profile.update(new_tokens=config.CACHE_REUSE_NEW_TOKENS, cache_reuse={
-                "requests_per_question": config.CACHE_REUSE_REQUESTS,
-                "pressure_window": config.CACHE_REUSE_WINDOW,
-                "capacities_mib": config.CACHE_REUSE_CAPACITIES_MIB,
-                **({"native_only": True} if config.PAPER_NATIVE else {}),
-                **({"upload_reuse": True, "upload_rate": config.KV_REUSE_RATE,
-                    "upload_port": config.KV_REUSE_PORT} if config.PAPER_UPLOAD_REUSE else {}),
-                **({"compare_bf16": True, "bf16_artifact": str(config.CAPACITY_BF16_ARTIFACT)}
-                   if config.PAPER_CAPACITY else {}),
-            })
             profile["hotpotqa"]["pool_size"] = config.HOTPOTQA_QUESTIONS
         elif config.PAPER_QUALITY_DIAGNOSTIC:
             profile.update(new_tokens=config.DIAGNOSTIC_NEW_TOKENS, quality_diagnostic={
@@ -82,10 +72,43 @@ def settings_for_run():
             profile["hotpotqa"]["pool_size"] = config.HOTPOTQA_QUESTIONS
         elif config.MAIN_RUN is not None:
             profile["hotpotqa"]["pool_size"] = 100
-        case.update(same_share=0.0, cross_share=1.0,
-                    reuse_count=config.CACHE_REUSE_REQUESTS if config.PAPER_CACHE_REUSE else 1)
+        case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
+    elif config.PAPER_QASPER_CAPACITY:
+        profile.update(documents=config.QASPER_DOCUMENTS, questions_per_document=1)
+    elif config.PAPER_ARC_REPAIR:
+        from ..validation.reuse_experiment.arc_cohort import DATASET, DATA_SHA256
+
+        profile.pop("reuse_experiment")
+        profile.pop("prefix_tokens")
+        profile.pop("pressure_window")
+        profile.update(documents=config.ARC_QUESTIONS, questions_per_document=1,
+                       new_tokens=config.ARC_NEW_TOKENS, arc_challenge={
+                           "dataset": DATASET, "path": str(config.ARC_CHALLENGE_PATH), "sha256": DATA_SHA256,
+                       })
+        bf16_method = f"cross_model_bf16_repair{config.ARC_BF16_REPAIR}"
+        profile["arc_repair"] = {
+            "bf16_artifact": str(config.DIAGNOSTIC_BF16_ARTIFACT),
+            "bf16_method": bf16_method,
+            "repair_fractions": {
+                bf16_method: config.ARC_BF16_REPAIR / 100,
+                **{f"cross_model_repair{percent}": percent / 100 for percent in config.ARC_REPAIR_FRACTIONS},
+            },
+        }
+        case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
     elif config.DATASET != "qasper":
         raise ValueError(f"Unknown Top-Arch dataset: {config.DATASET}")
+    if config.PAPER_CACHE_REUSE:
+        case.update(same_share=0.0, cross_share=1.0, reuse_count=config.CACHE_REUSE_REQUESTS)
+        profile.update(new_tokens=config.CACHE_REUSE_NEW_TOKENS, cache_reuse={
+            "requests_per_question": config.CACHE_REUSE_REQUESTS,
+            "pressure_window": config.CACHE_REUSE_WINDOW,
+            "capacities_mib": config.CACHE_REUSE_CAPACITIES_MIB,
+            **({"native_only": True} if config.PAPER_NATIVE else {}),
+            **({"upload_reuse": True, "upload_rate": config.KV_REUSE_RATE,
+                "upload_port": config.KV_REUSE_PORT} if config.PAPER_UPLOAD_REUSE else {}),
+            **({"compare_bf16": True, "bf16_artifact": str(config.CAPACITY_BF16_ARTIFACT)}
+               if config.PAPER_CAPACITY else {}),
+        })
     serving.E2E_PROFILES["top_arch"] = profile
     os.environ["KV_TOP_E2E_PROFILE"] = "top_arch"
     return resolve_settings(serving)
@@ -113,7 +136,10 @@ def evaluate(peers, output, report, *, upload_peer=None):
     study = config.PAPER_CODEC_STUDY
     cache_reuse = settings["profile"].get("cache_reuse")
     diagnostic = settings["profile"].get("quality_diagnostic")
-    stop_at_eos = bool(cache_reuse or diagnostic)
+    arc_repair = settings["profile"].get("arc_repair")
+    repair_sweep = diagnostic or arc_repair
+    bf16_method = arc_repair["bf16_method"] if arc_repair else quality_diagnostic.BF16_REPAIR
+    stop_at_eos = bool(cache_reuse or repair_sweep)
     pressure_arms = cache_reuse_study.pressure_arms(cache_reuse) if cache_reuse else {}
     native_only = config.PAPER_NATIVE
     upload_reuse = config.PAPER_UPLOAD_REUSE
@@ -135,6 +161,12 @@ def evaluate(peers, output, report, *, upload_peer=None):
     from ..validation.reuse_experiment.request_schedule import make_reuse_trace
     from ..validation.semcache_smoke import TINYBERT_REVISION
     from ..validation.serving_e2e import add_quality, models_and_prompts, run_trace
+
+    quality_options = {}
+    if arc_repair:
+        from ..validation.reuse_experiment.arc_cohort import score_choice
+
+        quality_options["score"] = score_choice
 
     device = torch.device("cuda:0")
     if torch.cuda.device_count() != 1 or not torch.cuda.is_bf16_supported():
@@ -170,7 +202,7 @@ def evaluate(peers, output, report, *, upload_peer=None):
 
     compare_source_codecs = config.SOURCE_CODEC_DIAGNOSTIC
     frozen_cohort = compare_source_codecs or config.REPLAY_225121_QKV
-    paired = frozen_cohort or "hotpotqa" in settings["profile"]
+    paired = frozen_cohort or bool(cache_reuse or arc_repair) or "hotpotqa" in settings["profile"]
     if frozen_cohort:
         cohort = old["cohort"]
         selected = select_cohort(cohort, settings["qa_report_sha256"])
@@ -219,7 +251,7 @@ def evaluate(peers, output, report, *, upload_peer=None):
             if metadata[name] != sha(base / source):
                 raise ValueError(f"Mapper calibration mismatch: {name}")
     route.update(artifact=str(artifact), manifest=artifact_manifest("rarecache", artifact))
-    bf16_spec = diagnostic or (cache_reuse if capacity_study else None)
+    bf16_spec = repair_sweep or (cache_reuse if cache_reuse and cache_reuse.get("compare_bf16") else None)
     if bf16_spec:
         bf16_artifact = Path(bf16_spec["bf16_artifact"]).resolve()
         bf16_metadata = read(bf16_artifact / "calibration.json")
@@ -238,7 +270,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
             "torch": str(torch.__version__), "transformers": transformers.__version__,
             "qdisc_before": read_qdiscs(output, "before"),
             "workload": ("one producer and repeated identical QA per prefix; interleaved groups"
-                         if cache_reuse else "paired single QA per prefix; repair100 on probe IDs only"),
+                         if cache_reuse else "paired ARC-Challenge; direct choice label; one request per prefix"
+                         if arc_repair else "paired single QA per prefix; repair100 on probe IDs only"),
             "stop_at_eos": stop_at_eos,
             **({"clock_snapshot": clock_snapshot()} if capacity_study else {}),
             "scope": ("UD prefill and packed TCP upload for the uploaded arm; 4B serving and cache "
@@ -298,7 +331,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
     else:
         trace = make_reuse_trace(selected, tokenizer, pair, case, profile, settings["seed"])
     if stop_at_eos:
-        print(f"HotpotQA: selected {len(selected)} distinct questions; EOS IDs {sorted(eos)}", flush=True)
+        dataset = {"qasper": "QASPER", "arc_challenge": "ARC-Challenge"}.get(config.DATASET, "HotpotQA")
+        print(f"{dataset}: selected {len(selected)} distinct questions; EOS IDs {sorted(eos)}", flush=True)
     adapter_for_model = dict(zip(pair, config.ADAPTERS, strict=True))
     trace = [replace(event, request=replace(
         event.request, adapter_id=adapter_for_model[event.request.model_id],
@@ -334,6 +368,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
         traces = {name: traces["full"] if name == "full" else trace for name in pressure_arms}
     if diagnostic:
         traces = quality_diagnostic.build_traces(traces, probe_ids)
+    elif arc_repair:
+        traces = {"full": traces["full"], **dict.fromkeys(arc_repair["repair_fractions"], trace)}
     methods = tuple(traces)
     replays = {name: [] for name in methods}
     expected_paths = {"full": "full_recompute", "target_native": "native_kv_hit",
@@ -350,15 +386,16 @@ def evaluate(peers, output, report, *, upload_peer=None):
         expected_paths["target_native_4096mib"] = "native_kv_hit"
     if diagnostic:
         expected_paths["target_native_bf16"] = "native_kv_hit"
-        expected_paths.update({name: "cross_model_kv_hit" for name in diagnostic["repair_fractions"]})
+    if repair_sweep:
+        expected_paths.update({name: "cross_model_kv_hit" for name in repair_sweep["repair_fractions"]})
 
     def mapper_for(method):
-        if diagnostic:
-            fraction = diagnostic["repair_fractions"].get(method)
+        if repair_sweep:
+            fraction = repair_sweep["repair_fractions"].get(method)
             if fraction is None:
                 return None
             repaired = {**settings, "repair_fraction": fraction}
-            if method == quality_diagnostic.BF16_REPAIR:
+            if method == bf16_method:
                 repaired["lora_routes"] = {target: bf16_route}
             return transfer_for("lora_fitted", repaired, target, identities, snapshots, device)[0]
         if cache_reuse:
@@ -381,9 +418,9 @@ def evaluate(peers, output, report, *, upload_peer=None):
         return transfer
 
     def replay(method, events, tokens, active_mapper):
-        if diagnostic:
+        if repair_sweep:
             kind = {"full": "full", "target_native_bf16": "exact"}.get(method, "lora_fitted")
-            replay_codec = codec if kind == "lora_fitted" and method != quality_diagnostic.BF16_REPAIR else None
+            replay_codec = codec if kind == "lora_fitted" and method != bf16_method else None
             replay_case = {**case, "cache_policy": "lru", "codec": "bitpack5" if replay_codec else "raw"}
             return run_trace(runtime, kind, active_mapper, index, events, replay_case, tokens,
                              replay_codec, stop_at_eos=True)
@@ -439,6 +476,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
                                for name in pressure_arms}
             if diagnostic:
                 warm_traces = quality_diagnostic.build_traces(warm_traces, probe_ids, warmup=True)
+            elif arc_repair:
+                warm_traces = {"full": warm_traces["full"], **dict.fromkeys(arc_repair["repair_fractions"], warm)}
             for method, events in warm_traces.items():
                 active_mapper = mapper_for(method)
                 if replay(method, events, 2, active_mapper)[-1]["path"] != expected_paths[method]:
@@ -479,7 +518,7 @@ def evaluate(peers, output, report, *, upload_peer=None):
                     for row, event in zip(rows, events, strict=True):
                         if event.kind != "producer" and row["path"] != expected_paths[method]:
                             raise RuntimeError(f"{row['request_id']}: expected {method}, got {row['path']}")
-                add_quality(rows, events, tokenizer, eos)
+                add_quality(rows, events, tokenizer, eos, **quality_options)
                 frames = [frame for session in sessions.values() for frame in session.events]
                 row = {
                     "kind": "replay", "method": method, "replay": round_id, "requests": rows,
@@ -508,9 +547,9 @@ def evaluate(peers, output, report, *, upload_peer=None):
                         row["repair_fraction"] = (settings["repair_fraction"]
                                                   if method != "full" and not native_only else None)
                     row["mapper_fit_codec"] = None if native_only else row["kv_codec"]
-                if diagnostic:
-                    row["repair_fraction"] = diagnostic["repair_fractions"].get(method)
-                    row["kv_codec"] = ("raw" if method in {"target_native_bf16", quality_diagnostic.BF16_REPAIR}
+                if repair_sweep:
+                    row["repair_fraction"] = repair_sweep["repair_fractions"].get(method)
+                    row["kv_codec"] = ("raw" if method in {"target_native_bf16", bf16_method}
                                        else "bitpack5" if row["repair_fraction"] is not None else None)
                     row["mapper_fit_codec"] = row["kv_codec"] if row["repair_fraction"] is not None else None
                 del active_mapper
@@ -528,8 +567,14 @@ def evaluate(peers, output, report, *, upload_peer=None):
         )
         if cache_reuse:
             cache_reuse_study.summarize_pressure(entry, rows, traces[method], capacity)
-        if diagnostic:
+        if repair_sweep:
             entry["generation"] = quality_diagnostic.generation_stats(rows, replays["full"], eos)
+        if arc_repair:
+            entry["qa_accuracy"] = entry["qa_em"]
+            entry["unparsed_choices"] = sum(
+                item["predicted_choice"] is None for row in rows for item in row["requests"]
+                if item["kind"] != "producer"
+            )
         results[method] = entry
     summary = {"kind": "summary", "methods": results}
     if study:

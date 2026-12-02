@@ -49,20 +49,24 @@ MEDQA_QKV_MAPPER_ARTIFACT = None  # Set to this pair's artifact after fitting.
 PAPER_CODEC_RUN = "paper-codec-study-hotpotqa"
 PAPER_CACHE_REUSE_RUN = "paper-cache-reuse-hotpotqa"
 PAPER_CAPACITY_RUN = "paper-cache-capacity-hotpotqa"
+PAPER_QASPER_CAPACITY_RUN = "paper-cache-capacity-qasper"
 PAPER_NATIVE_RUN = "paper-target-native-hotpotqa"
 PAPER_UPLOAD_REUSE_RUN = "paper-upload-reuse-hotpotqa"
 PAPER_QUALITY_DIAGNOSTIC_RUN = "paper-quality-diagnostic-hotpotqa"
+PAPER_ARC_REPAIR_RUN = "paper-arc-challenge-repair"
 
 # Select a fixed paper run per Slurm job, e.g. KV_TOP_ARCH_MAIN=quality:medqa:30.
 # Jobs inherit this value in every ES/UD process.
 MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
-PAPER_CAPACITY = MAIN_RUN == PAPER_CAPACITY_RUN
+PAPER_QASPER_CAPACITY = MAIN_RUN == PAPER_QASPER_CAPACITY_RUN
+PAPER_CAPACITY = MAIN_RUN in {PAPER_CAPACITY_RUN, PAPER_QASPER_CAPACITY_RUN}
 PAPER_NATIVE = MAIN_RUN == PAPER_NATIVE_RUN
 PAPER_UPLOAD_REUSE = MAIN_RUN == PAPER_UPLOAD_REUSE_RUN
-PAPER_CACHE_REUSE = MAIN_RUN in {
-    PAPER_CACHE_REUSE_RUN, PAPER_CAPACITY_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN,
+PAPER_CACHE_REUSE = PAPER_CAPACITY or MAIN_RUN in {
+    PAPER_CACHE_REUSE_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN,
 }
 PAPER_QUALITY_DIAGNOSTIC = MAIN_RUN == PAPER_QUALITY_DIAGNOSTIC_RUN
+PAPER_ARC_REPAIR = MAIN_RUN == PAPER_ARC_REPAIR_RUN
 SOURCE_CODEC_DIAGNOSTIC = MAIN_RUN == "source-codec-225121"
 REPLAY_225121_QKV = MAIN_RUN in {"replay-225121-qkv", "replay-225121-qkv-expanded"}
 REPLAY_225121_MAX_QUESTIONS = 32 if MAIN_RUN == "replay-225121-qkv-expanded" else None
@@ -89,8 +93,8 @@ elif REPLAY_225121_QKV:
     if REPLAY_225121_CODEC not in {"raw", "bitpack5"}:
         raise ValueError("KV_TOP_REPLAY_CODEC must be raw or bitpack5")
 
-elif MAIN_RUN not in {None, PAPER_CODEC_RUN, PAPER_CACHE_REUSE_RUN, PAPER_CAPACITY_RUN,
-                      PAPER_QUALITY_DIAGNOSTIC_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN}:
+elif MAIN_RUN not in {None, PAPER_CODEC_RUN, PAPER_QUALITY_DIAGNOSTIC_RUN,
+                      PAPER_ARC_REPAIR_RUN} and not PAPER_CACHE_REUSE:
     paper_adapters = {
         "medqa": ("medqa_17b", "medqa"),
         "medmcqa": ("medqa_17b", "medmcqa"),
@@ -113,8 +117,8 @@ elif MAIN_RUN not in {None, PAPER_CODEC_RUN, PAPER_CACHE_REUSE_RUN, PAPER_CAPACI
     NETEM_RATE = None if experiment == "quality" else "100mbit"
     REPEATS = 1 if experiment == "quality" else 2
 
-if PAPER_CACHE_REUSE or PAPER_QUALITY_DIAGNOSTIC:
-    DATASET = "hotpotqa"
+if PAPER_CACHE_REUSE or PAPER_QUALITY_DIAGNOSTIC or PAPER_ARC_REPAIR:
+    DATASET = "qasper" if PAPER_QASPER_CAPACITY else "hotpotqa"
     HOTPOTQA_SKIP = 108
     ADAPTERS = MEDQA_QKV_ADAPTERS
     MAPPER_ARTIFACT = Path("/data") / getuser() / (
@@ -134,10 +138,16 @@ if PAPER_CACHE_REUSE:
     CACHE_MIB = CACHE_REUSE_CAPACITIES_MIB[0]
 
 if PAPER_CAPACITY:
-    HOTPOTQA_QUESTIONS = int(getenv("KV_CAPACITY_QUESTIONS", "64"))
-    REPEATS = int(getenv("KV_CAPACITY_REPEATS", "1"))
-    if HOTPOTQA_QUESTIONS not in (32, 64, 96) or REPEATS not in (1, 2):
-        raise ValueError("Expected 32, 64, or 96 contexts and one or two replays")
+    if PAPER_QASPER_CAPACITY:
+        QASPER_DOCUMENTS = CACHE_REUSE_WINDOW
+        CACHE_REUSE_CAPACITIES_MIB = (4096,)
+        CACHE_MIB = CACHE_REUSE_CAPACITIES_MIB[0]
+        REPEATS = 1
+    else:
+        HOTPOTQA_QUESTIONS = int(getenv("KV_CAPACITY_QUESTIONS", "64"))
+        REPEATS = int(getenv("KV_CAPACITY_REPEATS", "1"))
+        if HOTPOTQA_QUESTIONS not in (32, 64, 96) or REPEATS not in (1, 2):
+            raise ValueError("Expected 32, 64, or 96 contexts and one or two replays")
     REPAIR_FRACTION = 0.80
     CAPACITY_BF16_ARTIFACT = Path("/data") / getuser() / (
         "repos/lab/kv_cache/results/e2e/"
@@ -154,14 +164,25 @@ if PAPER_NATIVE or PAPER_UPLOAD_REUSE:
         CACHE_REUSE_REQUESTS = 2
         CACHE_REUSE_WINDOW = 8
 
+if PAPER_QUALITY_DIAGNOSTIC or PAPER_ARC_REPAIR:
+    DIAGNOSTIC_BF16_ARTIFACT = Path("/data") / getuser() / (
+        "repos/lab/kv_cache/results/e2e/ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
+    )
+
 if PAPER_QUALITY_DIAGNOSTIC:
     HOTPOTQA_QUESTIONS = 200  # Reconstruct the exact evaluation pool from job 225966.
     DIAGNOSTIC_QUESTIONS = 24
     DIAGNOSTIC_NEW_TOKENS = 32
     DIAGNOSTIC_REFERENCE_REPORT = MAPPER_ARTIFACT.parents[1] / "report.jsonl"
-    DIAGNOSTIC_BF16_ARTIFACT = Path("/data") / getuser() / (
-        "repos/lab/kv_cache/results/e2e/ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
-    )
+
+if PAPER_ARC_REPAIR:
+    DATASET = "arc_challenge"
+    ARC_CHALLENGE_PATH = HOTPOTQA_PATH.parent / "arc-challenge-test.parquet"
+    ARC_QUESTIONS = 96
+    ARC_NEW_TOKENS = 8
+    ARC_REPAIR_FRACTIONS = (20, 30, 50, 80)
+    ARC_BF16_REPAIR = 30
+    REPEATS = 1
 
 PAPER_CODEC_STUDY = MAIN_RUN == PAPER_CODEC_RUN
 if PAPER_CODEC_STUDY:
