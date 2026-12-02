@@ -7,7 +7,7 @@ import socket
 import sys
 from time import perf_counter
 
-from . import codec_study, config
+from . import cache_reuse_study, codec_study, config
 from .metrics.netem import read_qdiscs
 from .metrics.record import write_row
 from .source_codec import QUESTIONS, select_cohort
@@ -59,9 +59,17 @@ def settings_for_run():
         if config.PAPER_CODEC_STUDY:
             profile.update(new_tokens=config.PAPER_CODEC_NEW_TOKENS, codec_study=codec_study.METHODS)
             profile["hotpotqa"]["pool_size"] = config.HOTPOTQA_QUESTIONS
+        elif config.PAPER_CACHE_REUSE:
+            profile.update(new_tokens=config.CACHE_REUSE_NEW_TOKENS, cache_reuse={
+                "requests_per_question": config.CACHE_REUSE_REQUESTS,
+                "pressure_window": config.CACHE_REUSE_WINDOW,
+                "capacities_mib": config.CACHE_REUSE_CAPACITIES_MIB,
+            })
+            profile["hotpotqa"]["pool_size"] = config.HOTPOTQA_QUESTIONS
         elif config.MAIN_RUN is not None:
             profile["hotpotqa"]["pool_size"] = 100
-        case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
+        case.update(same_share=0.0, cross_share=1.0,
+                    reuse_count=config.CACHE_REUSE_REQUESTS if config.PAPER_CACHE_REUSE else 1)
     elif config.DATASET != "qasper":
         raise ValueError(f"Unknown Top-Arch dataset: {config.DATASET}")
     serving.E2E_PROFILES["top_arch"] = profile
@@ -89,6 +97,9 @@ def evaluate(peers, output, report):
                       TOKENIZERS_PARALLELISM="false")
     settings = settings_for_run()
     study = config.PAPER_CODEC_STUDY
+    cache_reuse = settings["profile"].get("cache_reuse")
+    capacities = (cache_reuse_study.capacities_by_method(cache_reuse["capacities_mib"])
+                  if cache_reuse else {})
     sys.path[:0] = [str(Path(settings["semcache_root"]) / "src"),
                    str(Path(settings["repo"]["path"]) / "baseline/crosskv/src")]
 
@@ -172,8 +183,8 @@ def evaluate(peers, output, report):
         old = {**old, "cohort": selected}
 
     started = perf_counter()
-    if study and config.MAPPER_ARTIFACT is None:
-        raise ValueError("The codec study requires the existing BF16 calibration artifact")
+    if (study or cache_reuse) and config.MAPPER_ARTIFACT is None:
+        raise ValueError("This experiment requires a fitted mapper artifact")
     if config.MAPPER_ARTIFACT is None:
         _, _, _, cohort, prompts = models_and_prompts(settings, qa, old, device, load_runtime=False)
         fit(settings, {}, output / "mapper_fit.json", device, prompts, cohort,
@@ -183,11 +194,21 @@ def evaluate(peers, output, report):
         artifact = Path(config.MAPPER_ARTIFACT).resolve()
         base = Path(settings["artifacts"]["rarecache"])
         metadata = read(artifact / "calibration.json")
+        if cache_reuse and metadata.get("source_kv_codec") != "bitpack5":
+            raise ValueError("Cache reuse study requires a mapper fitted on bitpack5 source KV")
         for name, source in (("fit_examples_sha256", "fit_examples.json"),
                              ("base_metadata_sha256", "calibration.json")):
             if metadata[name] != sha(base / source):
                 raise ValueError(f"Mapper calibration mismatch: {name}")
     route.update(artifact=str(artifact), manifest=artifact_manifest("rarecache", artifact))
+    if cache_reuse:
+        write_row(report, {
+            "kind": "settings", "serving": settings, "gpu": torch.cuda.get_device_name(device),
+            "torch": str(torch.__version__), "transformers": transformers.__version__,
+            "qdisc_before": read_qdiscs(output, "before"),
+            "workload": "one producer and repeated identical QA per prefix; interleaved groups",
+            "scope": "ES GPU cache, UD CPU LoRA delta over TCP, single host",
+        })
     write_row(report, {"kind": "mapper", "artifact": str(artifact),
                        "preparation_seconds": perf_counter() - started})
 
@@ -222,7 +243,11 @@ def evaluate(peers, output, report):
     profile = settings["profile"]
     case = profile["scenarios"][0]
     selected = list(zip(cohort, prompts, strict=True))
-    if paired:
+    if cache_reuse:
+        trace = cache_reuse_study.make_pressure_trace(
+            selected, tokenizer, pair, case, cache_reuse, settings["seed"],
+        )
+    elif paired:
         trace = make_trace(selected, tokenizer, pair, case, 1, settings["seed"])
     else:
         trace = make_reuse_trace(selected, tokenizer, pair, case, profile, settings["seed"])
@@ -246,13 +271,15 @@ def evaluate(peers, output, report):
     eos = {end} if isinstance(end, int) else set(end or ())
     model_bytes = torch.cuda.memory_allocated(device)
     mapper = None
-    if not study:
+    if not (study or cache_reuse):
         mapper, _ = transfer_for("lora_fitted", settings, target, identities, snapshots, device)
     codec = KVBitpackCodec()
     traces = (paired_hit_traces(trace, pair[1], target, compare_source_codecs=compare_source_codecs)
               if paired else dict.fromkeys(METHODS, trace))
     if study:
         traces = {name: traces[method[0]] for name, method in codec_study.METHODS.items()}
+    if cache_reuse:
+        traces = {name: traces["full"] if name == "full" else trace for name in capacities}
     methods = tuple(traces)
     replays = {name: [] for name in methods}
     expected_paths = {"full": "full_recompute", "target_native": "native_kv_hit",
@@ -263,8 +290,14 @@ def evaluate(peers, output, report):
     if study:
         expected_paths.update({name: expected_paths[method[0]]
                                for name, method in codec_study.METHODS.items()})
+    if cache_reuse:
+        expected_paths.update({name: "cross_model_kv_hit" for name in capacities if name != "full"})
 
     def mapper_for(method):
+        if cache_reuse:
+            if method == "full":
+                return None
+            return transfer_for("lora_fitted", settings, target, identities, snapshots, device)[0]
         if not study:
             return mapper
         fitted_codec = codec_study.METHODS[method][2]
@@ -278,6 +311,10 @@ def evaluate(peers, output, report):
         return transfer
 
     def replay(method, events, tokens, active_mapper):
+        if cache_reuse and method != "full":
+            replay_case = {**case, "cache_mib": capacities[method], "cache_policy": "lru"}
+            return run_trace(runtime, "lora_fitted", active_mapper, index, events,
+                             replay_case, tokens, codec)
         if study:
             trace_name, stored_codec, _ = codec_study.METHODS[method]
             kind = {"full": "full", "target_native": "exact"}.get(trace_name, "lora_fitted")
@@ -306,6 +343,9 @@ def evaluate(peers, output, report):
             if study:
                 warm_traces = {name: warm_traces[method[0]]
                                for name, method in codec_study.METHODS.items()}
+            if cache_reuse:
+                warm_traces = {name: warm_traces["full"] if name == "full" else warm
+                               for name in capacities}
             for method, events in warm_traces.items():
                 active_mapper = mapper_for(method)
                 if replay(method, events, 2, active_mapper)[-1]["path"] != expected_paths[method]:
@@ -320,7 +360,7 @@ def evaluate(peers, output, report):
             order = methods if round_id % 2 == 0 else methods[::-1]
             for method in order:
                 events = traces[method]
-                if study:
+                if study or cache_reuse:
                     torch.cuda.empty_cache()
                 active_mapper = mapper_for(method)
                 for session in sessions.values():
@@ -332,7 +372,7 @@ def evaluate(peers, output, report):
                 rows = replay(method, events, budget, active_mapper)
                 runtime.sync()
                 wall = perf_counter() - started
-                if paired:
+                if paired and not cache_reuse:
                     for row, event in zip(rows, events, strict=True):
                         if event.kind != "producer" and row["path"] != expected_paths[method]:
                             raise RuntimeError(f"{row['request_id']}: expected {method}, got {row['path']}")
@@ -357,14 +397,26 @@ def evaluate(peers, output, report):
                                               "cross_model_bitpack5": "bitpack5"}[method]
                 if study:
                     row["kv_codec"], row["mapper_fit_codec"] = codec_study.METHODS[method][1:]
+                if cache_reuse:
+                    row["cache_capacity_mib"] = capacities[method]
+                    row["kv_codec"] = "bitpack5" if method != "full" else None
+                    row["mapper_fit_codec"] = row["kv_codec"]
                 del active_mapper
                 write_row(report, row)
                 replays[method].append(row)
                 print(f"{method} replay {round_id}: {wall:.1f} s", flush=True)
 
-    results = {method: summarize(rows, trace=None if paired else traces[method],
-                                 cache_capacity_bytes=config.CACHE_MIB << 20)[0]
-               for method, rows in replays.items()}
+    results = {}
+    for method, rows in replays.items():
+        capacity = capacities.get(method, config.CACHE_MIB)
+        summarize_trace = not paired or (cache_reuse and capacity is not None)
+        entry, _ = summarize(
+            rows, trace=traces[method] if summarize_trace else None,
+            cache_capacity_bytes=None if capacity is None else capacity << 20,
+        )
+        if cache_reuse:
+            cache_reuse_study.summarize_pressure(entry, rows, traces[method], capacity)
+        results[method] = entry
     summary = {"kind": "summary", "methods": results}
     if study:
         for method, entry in results.items():
