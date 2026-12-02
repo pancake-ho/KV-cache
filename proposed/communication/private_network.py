@@ -11,7 +11,9 @@ def _run(*command):
 
 
 def run():
-    rate_args = [] if config.NETEM_RATE is None else ["rate", config.NETEM_RATE]
+    uplink_rate = os.environ.get("KV_UPLINK_RATE")
+    if uplink_rate not in (None, "50mbit", "100mbit", "300mbit"):
+        raise ValueError("Expected KV_UPLINK_RATE of 50mbit, 100mbit, or 300mbit")
     endpoints = (
         (config.ES_NAMESPACE, "ves", config.ES_IP),
         (config.UD_NAMESPACE, "vud", config.UD_IP),
@@ -24,6 +26,10 @@ def run():
     _run("ip", "link", "add", "ves", "type", "veth", "peer", "name", "vud")
 
     for namespace, device, address in endpoints:
+        rate = config.NETEM_RATE
+        if uplink_rate is not None:
+            rate = uplink_rate if namespace == config.UD_NAMESPACE else None
+        rate_args = [] if rate is None else ["rate", rate]
         _run("ip", "link", "set", device, "netns", namespace)
         _run(
             "ip", "-n", namespace, "addr", "add",
@@ -37,4 +43,8 @@ def run():
             *rate_args,
         )
 
-    launcher.main()
+    if uplink_rate is None:
+        launcher.main()
+    else:
+        from . import kv_uplink
+        kv_uplink.main()

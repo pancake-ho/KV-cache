@@ -6,8 +6,14 @@ from ..validation.e2e_workload import distribution
 from ..validation.reuse_experiment.request_schedule import make_reuse_trace
 
 
-def capacities_by_method(capacities_mib):
-    return {"full": None, **{f"cross_model_{mib}mib": mib for mib in capacities_mib}}
+def pressure_arms(spec):
+    """Return method -> (storage/fit codec, cache budget in MiB)."""
+    arms = {"full": (None, None)}
+    for mib in spec["capacities_mib"]:
+        if spec.get("compare_bf16"):
+            arms[f"cross_model_bf16_{mib}mib"] = ("raw", mib)
+        arms[f"cross_model_{mib}mib"] = ("bitpack5", mib)
+    return arms
 
 
 def make_pressure_trace(selected, tokenizer, pair, case, spec, seed):
@@ -38,6 +44,31 @@ def summarize_pressure(entry, replays, trace, capacity_mib):
         producer_setup_ms=distribution([row["producer_setup_ms"] for row in replays]),
         lora_payload_bytes=round(mean(row["hidden_bytes"] + row["delta_bytes"] for row in replays)),
     )
+    requests = [q for replay in replays for q in replay["requests"] if q["kind"] != "producer"]
+    if capacity_mib is not None and "resident_entries_before" in requests[0]:
+        entry["lookup"] = {
+            "resident_entries_before": distribution([q["resident_entries_before"] for q in requests]),
+            "peak_resident_entries": max(q["resident_entries"] for r in replays for q in r["requests"]),
+            "semantic_candidates": distribution([q["semantic_candidates"] for q in requests]),
+            "candidate_lookup_ms": distribution([q["candidate_lookup_ms"] for q in requests]),
+            "semantic_encoding_ms": distribution([q["semantic_encoding_ms"] for q in requests]),
+            "cluster_assignment_ms": distribution([q["cluster_assignment_ms"] for q in requests]),
+            "total_lookup_ms": distribution([
+                q["semantic_encoding_ms"] + q["cluster_assignment_ms"] + q["candidate_lookup_ms"]
+                for q in requests
+            ]),
+        }
+        entry["diagnostic_by_path"] = {}
+        for path in sorted({q["path"] for q in requests}):
+            rows = [q for q in requests if q["path"] == path]
+            entry["diagnostic_by_path"][path] = {
+                "requests": len(rows),
+                **{key: distribution([q[key] for q in rows]) for key in (
+                    "candidate_lookup_ms", "resident_entries_before", "semantic_candidates",
+                    "ttft_ms", "application_ms",
+                )},
+                "f1": mean(q["f1"] for q in rows),
+            }
     for path in ("cross_model_kv_hit", "miss_recompute"):
         times = [request["ttft_ms"] for row in replays for request in row["requests"]
                  if request["kind"] != "producer" and request["path"] == path]

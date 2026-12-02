@@ -11,13 +11,14 @@ def elapsed_ms(start):
 
 class ServingEngine:
     def __init__(self, runtime, *, cache=None, transfer=None, collect_cache_metrics=False,
-                 collect_mapping_metrics=False, collect_prefill_metrics=False):
+                 collect_mapping_metrics=False, collect_prefill_metrics=False, stop_at_eos=False):
         self.runtime = runtime
         self.cache = cache
         self.transfer = transfer
         self.collect_cache_metrics = collect_cache_metrics
         self.collect_mapping_metrics = collect_mapping_metrics
         self.collect_prefill_metrics = collect_prefill_metrics
+        self.stop_at_eos = stop_at_eos
 
     def serve(self, request: Request, budget: int):
         if budget < 1 or not request.token_ids:
@@ -116,8 +117,14 @@ class ServingEngine:
             self.runtime.sync()
             snapshot_ms = elapsed_ms(tick)
 
+        eos = set()
+        if self.stop_at_eos:
+            end = model.generation_config.eos_token_id
+            eos = {end} if isinstance(end, int) else set(end or ())
         tick = perf_counter()
         for step in range(budget - 1):
+            if generated[-1] in eos:
+                break
             result = self.runtime.forward(model, (generated[-1],), len(request.token_ids) + step, prefill)
             prefill = result.past_key_values
             generated.append(int(result.logits[0, -1].argmax().item()))

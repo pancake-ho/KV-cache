@@ -55,7 +55,7 @@ def load_transfer(method, settings, identities, snapshots, target, device):
 
 
 def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec, *,
-              collect_mapping_metrics=False):
+              collect_mapping_metrics=False, stop_at_eos=False):
     policy_name = case.get("cache_policy", "lru")
     policy = None
     if policy_name != "lru" and method != "full":
@@ -68,9 +68,12 @@ def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec,
         make_index(), case["cache_mib"] << 20, codec=codec, policy=policy)
     engine = ServingEngine(runtime, cache=cache, transfer=transfer,
                            collect_cache_metrics="cache_policy" in case,
-                           collect_mapping_metrics=collect_mapping_metrics)
+                           collect_mapping_metrics=collect_mapping_metrics, stop_at_eos=stop_at_eos)
     rows = []
+    record_entries = case.get("record_resident_entries", False) and cache is not None
     for event in trace:
+        if record_entries:
+            before_entries = len(cache.entries)
         if "reuse_count" in case:
             before_bytes = cache.bytes if cache is not None else 0
             before_evictions = cache.evictions if cache is not None else 0
@@ -79,6 +82,9 @@ def run_trace(runtime, method, transfer, make_index, trace, case, budget, codec,
         if "reuse_count" in case:
             row["resident_kv_bytes_before"] = before_bytes
             row["cache_evictions"] = cache.evictions - before_evictions if cache is not None else 0
+        if record_entries:
+            row["resident_entries_before"] = before_entries
+            row["resident_entries"] = len(cache.entries)
         rows.append(row)
     return rows
 
