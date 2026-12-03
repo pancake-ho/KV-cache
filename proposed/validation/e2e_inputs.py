@@ -150,7 +150,8 @@ def resolve_settings(config):
         reuse = {"path": str(dataset), "sha256": digest, "dataset": "QASPER v0.3 test"}
         if not profile["scenarios"]:
             raise ValueError("Reuse profiles require at least one scenario")
-    elif not profile.get("fit_only") and not 3 <= profile["documents"] <= len(old["cohort"]):
+    elif (not profile.get("fit_only") and not profile.get("longbench")
+          and not 3 <= profile["documents"] <= len(old["cohort"])):
         raise ValueError("Profile document count is outside the completed QA cohort")
     if not Path(old["dataset"]).is_file():
         raise FileNotFoundError(old["dataset"])

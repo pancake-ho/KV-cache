@@ -46,7 +46,7 @@ def format_question(row):
 
 
 def score_choice(text, references):
-    match = re.fullmatch(r"\s*([A-E])[.)]?\s*", text, flags=re.IGNORECASE)
+    match = re.match(r"\s*([A-E])\s*(?:[.)](?=\s|$)|$)", text, flags=re.IGNORECASE)
     choice = match[1].upper() if match else None
     correct = int(choice in references)
     # Keep the common trace schema. ARC summaries expose exact_match as accuracy.

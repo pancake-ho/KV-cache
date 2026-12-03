@@ -73,6 +73,14 @@ def settings_for_run():
         elif config.MAIN_RUN is not None:
             profile["hotpotqa"]["pool_size"] = 100
         case.update(same_share=0.0, cross_share=1.0, reuse_count=1)
+    elif config.PAPER_2WIKI:
+        profile.pop("reuse_experiment")
+        profile.update(
+            documents=config.LONG_BENCH_DOCUMENTS, questions_per_document=1,
+            prefix_tokens=config.LONG_BENCH_PREFIX_TOKENS, longbench={
+                "dataset": config.DATASET, "minimum_documents": config.LONG_BENCH_MIN_DOCUMENTS,
+            },
+        )
     elif config.PAPER_QASPER_CAPACITY:
         profile.update(documents=config.QASPER_DOCUMENTS, questions_per_document=1)
     elif config.PAPER_ARC_REPAIR:
@@ -331,7 +339,9 @@ def evaluate(peers, output, report, *, upload_peer=None):
     else:
         trace = make_reuse_trace(selected, tokenizer, pair, case, profile, settings["seed"])
     if stop_at_eos:
-        dataset = {"qasper": "QASPER", "arc_challenge": "ARC-Challenge"}.get(config.DATASET, "HotpotQA")
+        dataset = {
+            "qasper": "QASPER", "arc_challenge": "ARC-Challenge", "2wikimqa": "2WikiMQA",
+        }.get(config.DATASET, "HotpotQA")
         print(f"{dataset}: selected {len(selected)} distinct questions; EOS IDs {sorted(eos)}", flush=True)
     adapter_for_model = dict(zip(pair, config.ADAPTERS, strict=True))
     trace = [replace(event, request=replace(

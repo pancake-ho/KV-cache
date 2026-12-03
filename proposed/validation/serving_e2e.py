@@ -171,6 +171,12 @@ def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
         cohort, prompts = load_hotpotqa_cohort(
             hotpotqa, old, settings["profile"], template, tokenizers, settings["seed"],
         )
+    elif longbench := settings["profile"].get("longbench"):
+        from .reuse_experiment.longbench_cohort import load_longbench_cohort
+
+        cohort, prompts = load_longbench_cohort(
+            longbench, old, settings["profile"], template, tokenizers, settings["seed"],
+        )
     elif settings.get("evaluation_datasets") and load_runtime:
         from .lora_transfer.replay import generalization_cohort
 

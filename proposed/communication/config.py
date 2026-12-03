@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..validation.config import MODEL_17B, MODEL_4B, MULTI_USER_ADAPTERS
 
-DATASET = "hotpotqa"  # qasper or hotpotqa
+DATASET = "hotpotqa"
 HOTPOTQA_PATH = Path("/data") / getuser() / "kv_mapper_optim_runs/datasets/hotpot-dev-distractor.parquet"
 HOTPOTQA_QUESTIONS = 8
 HOTPOTQA_SKIP = 0
@@ -50,6 +50,8 @@ PAPER_CODEC_RUN = "paper-codec-study-hotpotqa"
 PAPER_CACHE_REUSE_RUN = "paper-cache-reuse-hotpotqa"
 PAPER_CAPACITY_RUN = "paper-cache-capacity-hotpotqa"
 PAPER_QASPER_CAPACITY_RUN = "paper-cache-capacity-qasper"
+PAPER_2WIKI_CAPACITY_RUN = "paper-cache-capacity-2wikimqa"
+PAPER_2WIKI_UPLOAD_RUN = "paper-upload-reuse-2wikimqa"
 PAPER_NATIVE_RUN = "paper-target-native-hotpotqa"
 PAPER_UPLOAD_REUSE_RUN = "paper-upload-reuse-hotpotqa"
 PAPER_QUALITY_DIAGNOSTIC_RUN = "paper-quality-diagnostic-hotpotqa"
@@ -59,12 +61,15 @@ PAPER_ARC_REPAIR_RUN = "paper-arc-challenge-repair"
 # Jobs inherit this value in every ES/UD process.
 MAIN_RUN = getenv("KV_TOP_ARCH_MAIN")
 PAPER_QASPER_CAPACITY = MAIN_RUN == PAPER_QASPER_CAPACITY_RUN
-PAPER_CAPACITY = MAIN_RUN in {PAPER_CAPACITY_RUN, PAPER_QASPER_CAPACITY_RUN}
+PAPER_2WIKI_CAPACITY = MAIN_RUN == PAPER_2WIKI_CAPACITY_RUN
+PAPER_2WIKI_UPLOAD = MAIN_RUN == PAPER_2WIKI_UPLOAD_RUN
+PAPER_2WIKI = PAPER_2WIKI_CAPACITY or PAPER_2WIKI_UPLOAD
+PAPER_CAPACITY = PAPER_2WIKI_CAPACITY or MAIN_RUN in {PAPER_CAPACITY_RUN, PAPER_QASPER_CAPACITY_RUN}
 PAPER_NATIVE = MAIN_RUN == PAPER_NATIVE_RUN
-PAPER_UPLOAD_REUSE = MAIN_RUN == PAPER_UPLOAD_REUSE_RUN
+PAPER_UPLOAD_REUSE = PAPER_2WIKI_UPLOAD or MAIN_RUN == PAPER_UPLOAD_REUSE_RUN
 PAPER_CACHE_REUSE = PAPER_CAPACITY or MAIN_RUN in {
-    PAPER_CACHE_REUSE_RUN, PAPER_NATIVE_RUN, PAPER_UPLOAD_REUSE_RUN,
-}
+    PAPER_CACHE_REUSE_RUN, PAPER_NATIVE_RUN,
+} or PAPER_UPLOAD_REUSE
 PAPER_QUALITY_DIAGNOSTIC = MAIN_RUN == PAPER_QUALITY_DIAGNOSTIC_RUN
 PAPER_ARC_REPAIR = MAIN_RUN == PAPER_ARC_REPAIR_RUN
 SOURCE_CODEC_DIAGNOSTIC = MAIN_RUN == "source-codec-225121"
@@ -138,7 +143,9 @@ if PAPER_CACHE_REUSE:
     CACHE_MIB = CACHE_REUSE_CAPACITIES_MIB[0]
 
 if PAPER_CAPACITY:
-    if PAPER_QASPER_CAPACITY:
+    if PAPER_2WIKI_CAPACITY:
+        REPEATS = 2
+    elif PAPER_QASPER_CAPACITY:
         QASPER_DOCUMENTS = CACHE_REUSE_WINDOW
         CACHE_REUSE_CAPACITIES_MIB = (4096,)
         CACHE_MIB = CACHE_REUSE_CAPACITIES_MIB[0]
@@ -164,6 +171,24 @@ if PAPER_NATIVE or PAPER_UPLOAD_REUSE:
         CACHE_REUSE_REQUESTS = 2
         CACHE_REUSE_WINDOW = 8
 
+if PAPER_2WIKI:
+    DATASET = "2wikimqa"
+    LONG_BENCH_PREFIX_TOKENS = (1536, 4500)
+    if PAPER_2WIKI_CAPACITY:
+        LONG_BENCH_DOCUMENTS = int(getenv("KV_2WIKI_CONTEXTS", "72"))
+        LONG_BENCH_MIN_DOCUMENTS = 24
+        repair_percent = int(getenv("KV_2WIKI_REPAIR_PERCENT", "80"))
+        if not 24 <= LONG_BENCH_DOCUMENTS <= 72 or repair_percent not in (50, 80):
+            raise ValueError("2WikiMQA capacity requires 24–72 contexts and 50% or 80% repair")
+        REPAIR_FRACTION = repair_percent / 100
+        # Up to 4500 tokens per 1.7B context. A 24-entry bitpack5 window fits 4 GiB.
+        CACHE_REUSE_WINDOW = 24
+    else:
+        LONG_BENCH_DOCUMENTS = LONG_BENCH_MIN_DOCUMENTS = CACHE_REUSE_WINDOW
+        KV_REUSE_RATE = getenv("KV_2WIKI_UPLOAD_RATE", KV_REUSE_RATE)
+        if KV_REUSE_RATE not in {"50mbit", "100mbit", "300mbit"}:
+            raise ValueError("KV_2WIKI_UPLOAD_RATE must be 50mbit, 100mbit, or 300mbit")
+
 if PAPER_QUALITY_DIAGNOSTIC or PAPER_ARC_REPAIR:
     DIAGNOSTIC_BF16_ARTIFACT = Path("/data") / getuser() / (
         "repos/lab/kv_cache/results/e2e/ud_es_225894_b0vn7mfo/lora_artifacts/medqa_qkv_4b"
@@ -182,6 +207,9 @@ if PAPER_ARC_REPAIR:
     ARC_NEW_TOKENS = 8
     ARC_REPAIR_FRACTIONS = (20, 30, 50, 80)
     ARC_BF16_REPAIR = 30
+    # Each query immediately follows its producer. Keep resident entries below
+    # the semantic index's candidate limit for both BF16 and bitpack5.
+    CACHE_MIB = 32
     REPEATS = 1
 
 PAPER_CODEC_STUDY = MAIN_RUN == PAPER_CODEC_RUN

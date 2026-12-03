@@ -48,6 +48,7 @@ def main():
     model_id, adapter = config.MODEL_17B, config.ADAPTERS[0]
     _, _, directory = config.ADAPTER_CHECKPOINTS[adapter]
     snapshot = Path(os.environ["KV_UPLINK_SOURCE_SNAPSHOT"]).resolve(strict=True)
+    uplink_mbps = int(config.KV_REUSE_RATE.removesuffix("mbit"))
     device = torch.device("cuda:0")
     codec = KVBitpackCodec()
     with connect_to_es(config.ES_IP, config.UD_IP, config.KV_REUSE_PORT) as peer:
@@ -81,8 +82,8 @@ def main():
                 runtime.sync()
                 prefill_ms = (perf_counter() - started) * 1000
             row = upload(peer, layers, codec, object_metadata={**job, "prefill_ms": prefill_ms})
-            if row["payload_goodput_mbps"] > 105:
-                raise RuntimeError("Traffic exceeded the configured 100 Mbps KV uplink limit")
+            if row["payload_goodput_mbps"] > 1.05 * uplink_mbps:
+                raise RuntimeError(f"Traffic exceeded the configured {uplink_mbps} Mbps KV uplink limit")
             print(f"Uploaded {job['request_id']} ({len(tokens)} tokens) "
                   f"at {row['payload_goodput_mbps']:.1f} Mbps", flush=True)
             del result, layers
