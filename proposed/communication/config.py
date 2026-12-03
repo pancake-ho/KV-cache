@@ -185,6 +185,10 @@ if PAPER_2WIKI:
         CACHE_REUSE_WINDOW = 24
     else:
         LONG_BENCH_DOCUMENTS = LONG_BENCH_MIN_DOCUMENTS = CACHE_REUSE_WINDOW
+        CACHE_REUSE_REQUESTS = int(getenv("KV_2WIKI_UPLOAD_REQUESTS") or CACHE_REUSE_REQUESTS)
+        REPEATS = int(getenv("KV_2WIKI_UPLOAD_REPEATS") or REPEATS)
+        if CACHE_REUSE_REQUESTS < 1 or REPEATS < 1:
+            raise ValueError("2WikiMQA upload requires positive request and replay counts")
         KV_REUSE_RATE = getenv("KV_2WIKI_UPLOAD_RATE", KV_REUSE_RATE)
         if KV_REUSE_RATE not in {"50mbit", "100mbit", "300mbit"}:
             raise ValueError("KV_2WIKI_UPLOAD_RATE must be 50mbit, 100mbit, or 300mbit")
