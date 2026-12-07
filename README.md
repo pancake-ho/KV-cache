@@ -123,7 +123,3 @@ The implementation integrates and evaluates ideas from the following works; the 
 - Jiao et al., **TinyBERT: Distilling BERT for Natural Language Understanding**, EMNLP 2020.
 
 Full references and experiment descriptions are available in the [capstone poster](docs/assets/poster.pdf).
-
-## Project Status
-
-Capstone poster submitted, December 2026. The project reports experimental trade-offs in device–edge LLM serving; it does not claim universal accuracy preservation, production readiness, or publication acceptance.
