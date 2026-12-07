@@ -1,9 +1,10 @@
 """Run one ES-centered Top-Arch trace with remote QKV LoRA and compressed KV."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 import os
 from pathlib import Path
 import socket
+from statistics import mean
 import sys
 from time import perf_counter
 
@@ -12,6 +13,7 @@ from .metrics.hardware import clock_snapshot
 from .metrics.netem import read_qdiscs
 from .metrics.record import write_row
 from .source_codec import QUESTIONS, select_cohort
+from .system_comparison import ExactPrefixIndex, SYSTEM_REPAIR_FRACTIONS, workload_fingerprint
 from .tx.lora_delta import LoRADeltaClient
 
 ROLES = ("source", "target")
@@ -115,11 +117,15 @@ def settings_for_run():
             **({"upload_reuse": True, "upload_rate": config.KV_REUSE_RATE,
                 "upload_port": config.KV_REUSE_PORT} if config.PAPER_UPLOAD_REUSE else {}),
             **({"compare_bf16": True, "bf16_artifact": str(config.CAPACITY_BF16_ARTIFACT)}
-               if config.PAPER_CAPACITY else {}),
+               if config.PAPER_CAPACITY or config.SYSTEM_ARM == "rarecache" else {}),
+            **({"system_arm": config.SYSTEM_ARM} if config.PAPER_SYSTEM_COMPARISON else {}),
         })
     serving.E2E_PROFILES["top_arch"] = profile
     os.environ["KV_TOP_E2E_PROFILE"] = "top_arch"
-    return resolve_settings(serving)
+    settings = resolve_settings(serving)
+    if config.SYSTEM_ARM == "cachebridge":
+        settings["cachebridge_artifact"] = str(serving.E2E_CACHEBRIDGE[config.PAIR].resolve())
+    return settings
 
 
 def paired_hit_traces(cross, target_model, target_adapter, *, compare_source_codecs=False):
@@ -150,8 +156,11 @@ def evaluate(peers, output, report, *, upload_peer=None):
     stop_at_eos = bool(cache_reuse or repair_sweep)
     pressure_arms = cache_reuse_study.pressure_arms(cache_reuse) if cache_reuse else {}
     native_only = config.PAPER_NATIVE
+    system_arm = config.SYSTEM_ARM
     upload_reuse = config.PAPER_UPLOAD_REUSE
-    capacity_study = bool(cache_reuse and (cache_reuse.get("compare_bf16") or native_only or upload_reuse))
+    capacity_study = bool(cache_reuse and (
+        cache_reuse.get("compare_bf16") or native_only or upload_reuse or system_arm
+    ))
     sys.path[:0] = [str(Path(settings["semcache_root"]) / "src"),
                    str(Path(settings["repo"]["path"]) / "baseline/crosskv/src")]
 
@@ -272,6 +281,14 @@ def evaluate(peers, output, report, *, upload_peer=None):
         bf16_route = {
             **route, "artifact": str(bf16_artifact), "manifest": bf16_spec["bf16_manifest"],
         }
+    if system_arm == "cachebridge":
+        cachebridge_artifact = Path(settings["cachebridge_artifact"])
+        cachebridge_manifest = artifact_manifest("cachebridge", cachebridge_artifact)
+        cachebridge_spec = read(cachebridge_artifact / "calibration.json")
+        if (cachebridge_spec.get("lora_route") is not None
+                or cachebridge_spec.get("source_kv_codec", "raw") != "raw"):
+            raise ValueError("Expected the configured base-model BF16 CacheBridge artifact")
+        settings["artifact_manifest"]["cachebridge"] = cachebridge_manifest
     if stop_at_eos:
         write_row(report, {
             "kind": "settings", "serving": settings, "gpu": torch.cuda.get_device_name(device),
@@ -282,11 +299,19 @@ def evaluate(peers, output, report, *, upload_peer=None):
                          if arc_repair else "paired single QA per prefix; repair100 on probe IDs only"),
             "stop_at_eos": stop_at_eos,
             **({"clock_snapshot": clock_snapshot()} if capacity_study else {}),
-            "scope": ("UD prefill and packed TCP upload for the uploaded arm; 4B serving and cache "
+            "scope": ("UD prefill and TCP KV upload for the uploaded arm; 4B serving and cache "
                       "on ES with remote CPU LoRA; one host and shared GPU"
                       if upload_reuse else "ES GPU cache, UD CPU LoRA delta over TCP, single host"),
         })
-    write_row(report, {"kind": "mapper", "artifact": str(artifact),
+    reported_artifact = artifact
+    if system_arm == "rarecache":
+        reported_artifact = bf16_artifact
+    elif system_arm == "cachebridge":
+        reported_artifact = cachebridge_artifact
+    elif system_arm == "full":
+        reported_artifact = None
+    write_row(report, {"kind": "mapper",
+                       "artifact": None if reported_artifact is None else str(reported_artifact),
                        "preparation_seconds": perf_counter() - started})
 
     if study:
@@ -313,7 +338,9 @@ def evaluate(peers, output, report, *, upload_peer=None):
             "manifest": refitted_route["manifest"], "preparation_seconds": perf_counter() - started,
         })
 
-    runtime, identities, snapshots, cohort, prompts = models_and_prompts(settings, qa, old, device)
+    runtime, identities, snapshots, cohort, prompts = models_and_prompts(
+        settings, qa, old, device, load_source=system_arm != "full",
+    )
     runtime.adapters = SplitLoRARegistry(runtime.models, sessions)
     pair = tuple(item.name for item in identities)
     tokenizer = runtime.tokenizers[pair[1]]
@@ -351,14 +378,22 @@ def evaluate(peers, output, report, *, upload_peer=None):
     if max(len(event.request.token_ids) for event in trace) + budget > min(x.context for x in identities):
         raise ValueError("Selected trace exceeds model context")
 
-    encoder = TinyBERTSemanticEncoder(
-        model_id=settings["tinybert_dir"] or TinyBERTSemanticEncoder.DEFAULT_MODEL_ID,
-        revision=TINYBERT_REVISION, local_files_only=True, device="cpu", dtype="float32",
-    )
+    if system_arm and system_arm != "proposed":
+        index = ExactPrefixIndex
+    else:
+        encoder = TinyBERTSemanticEncoder(
+            model_id=settings["tinybert_dir"] or TinyBERTSemanticEncoder.DEFAULT_MODEL_ID,
+            revision=TINYBERT_REVISION, local_files_only=True, device="cpu", dtype="float32",
+        )
 
-    def index():
-        return SemanticIndex(encoder, clusters=1)
+        def index():
+            return SemanticIndex(encoder, clusters=1)
 
+    gpu_uuid = None
+    if system_arm:
+        from .metrics.gpu_memory import process_gpu_uuid, sample_device_memory
+
+        gpu_uuid = process_gpu_uuid()
     model_bytes = torch.cuda.memory_allocated(device)
     mapper = None
     if not (study or stop_at_eos):
@@ -400,6 +435,15 @@ def evaluate(peers, output, report, *, upload_peer=None):
         expected_paths.update({name: "cross_model_kv_hit" for name in repair_sweep["repair_fractions"]})
 
     def mapper_for(method):
+        if method == "cachebridge":
+            from ..src.kv_transfer.adapter_pair import AdapterPairKVTransfer
+            from ..src.kv_transfer.affine import AffineKVMapper
+
+            if artifact_manifest("cachebridge", cachebridge_artifact) != cachebridge_manifest:
+                raise ValueError("CacheBridge artifact changed after validation")
+            fitted = AffineKVMapper(cachebridge_artifact, "cachebridge", identities, snapshots,
+                                    device, repair_fraction=0.0)
+            return AdapterPairKVTransfer(fitted, route["source"], route["target"])
         if repair_sweep:
             fraction = repair_sweep["repair_fractions"].get(method)
             if fraction is None:
@@ -437,17 +481,20 @@ def evaluate(peers, output, report, *, upload_peer=None):
         if cache_reuse and method != "full":
             storage_codec, mib = pressure_arms[method]
             replay_case = {
-                **case, "cache_mib": mib, "cache_policy": "lru", "codec": storage_codec,
+                **case, "cache_mib": mib, "codec": storage_codec,
+                "cache_policy": SemCachePrefixPolicy.name if method == "proposed" else "lru",
                 "record_resident_entries": capacity_study,
             }
             active_codec = codec if storage_codec == "bitpack5" else None
-            prime = upload_prime if method == "uploaded_cross_model_4096mib" else None
+            use_uploaded_kv = method in SYSTEM_REPAIR_FRACTIONS or method == "uploaded_cross_model_4096mib"
+            prime = upload_prime if use_uploaded_kv else None
             kind = "exact" if native_only else "lora_fitted"
             rows = run_trace(runtime, kind, active_mapper, index, events, replay_case, tokens,
                              active_codec, stop_at_eos=True, prime_source=prime)
-            if prime is not None and any(row["path"] != "cross_model_kv_hit"
-                                         for row, event in zip(rows, events, strict=True)
-                                         if event.kind != "producer"):
+            if prime is not None and not system_arm and any(
+                row["path"] != "cross_model_kv_hit"
+                for row, event in zip(rows, events, strict=True) if event.kind != "producer"
+            ):
                 raise RuntimeError("A target query did not hit its uploaded source prefix")
             return rows
         if study:
@@ -490,7 +537,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
                 warm_traces = {"full": warm_traces["full"], **dict.fromkeys(arc_repair["repair_fractions"], warm)}
             for method, events in warm_traces.items():
                 active_mapper = mapper_for(method)
-                if replay(method, events, 2, active_mapper)[-1]["path"] != expected_paths[method]:
+                warm_path = replay(method, events, 2, active_mapper)[-1]["path"]
+                if warm_path != expected_paths[method] and not (method == "proposed" and warm_path == "miss_recompute"):
                     raise RuntimeError(f"Warmup did not exercise {method}")
                 del active_mapper
         else:
@@ -520,10 +568,12 @@ def evaluate(peers, output, report, *, upload_peer=None):
                 mapper_bytes = torch.cuda.memory_allocated(device) - model_bytes
                 torch.cuda.reset_peak_memory_stats(device)
                 clocks_before = clock_snapshot() if capacity_study else None
-                started = perf_counter()
-                rows = replay(method, events, budget, active_mapper)
-                runtime.sync()
-                wall = perf_counter() - started
+                sample_memory = sample_device_memory(gpu_uuid) if gpu_uuid is not None else nullcontext()
+                with sample_memory as gpu_memory:
+                    started = perf_counter()
+                    rows = replay(method, events, budget, active_mapper)
+                    runtime.sync()
+                    wall = perf_counter() - started
                 if paired and not cache_reuse:
                     for row, event in zip(rows, events, strict=True):
                         if event.kind != "producer" and row["path"] != expected_paths[method]:
@@ -540,6 +590,8 @@ def evaluate(peers, output, report, *, upload_peer=None):
                     "hidden_bytes": sum(frame[1] for frame in frames),
                     "delta_bytes": sum(frame[2] for frame in frames),
                 }
+                if gpu_memory is not None:
+                    row["device_gpu_memory"] = gpu_memory
                 if paired:
                     row["producer_setup_ms"] = sum(
                         item["application_ms"] for item in rows if item["kind"] == "producer"
@@ -577,6 +629,16 @@ def evaluate(peers, output, report, *, upload_peer=None):
         )
         if cache_reuse:
             cache_reuse_study.summarize_pressure(entry, rows, traces[method], capacity)
+        if system_arm:
+            samples = [replay_row["device_gpu_memory"] for replay_row in rows]
+            targets = (q for replay_row in rows for q in replay_row["requests"] if q["kind"] != "producer")
+            entry["ttft_ms"]["mean"] = mean(q["ttft_ms"] for q in targets)
+            entry["device_gpu_memory"] = {
+                "gpu_uuid": gpu_uuid,
+                "peak_used_bytes_sampled": max(sample["peak_used_bytes"] for sample in samples),
+                "sample_count": sum(sample["sample_count"] for sample in samples),
+                "sampling_errors": [sample["sampling_error"] for sample in samples if "sampling_error" in sample],
+            }
         if repair_sweep:
             entry["generation"] = quality_diagnostic.generation_stats(rows, replays["full"], eos)
         if arc_repair:
@@ -587,6 +649,18 @@ def evaluate(peers, output, report, *, upload_peer=None):
             )
         results[method] = entry
     summary = {"kind": "summary", "methods": results}
+    if system_arm:
+        summary["system_comparison"] = {
+            "arm": system_arm, "workload_sha256": workload_fingerprint(traces[system_arm]),
+            "replays": profile["repeats"], "rpc_delay": config.NETEM_DELAY,
+            "target_adapter_sha256": route["target"]["adapter_sha256"],
+            "models": settings["models"], "questions": config.HOTPOTQA_QUESTIONS,
+            "requests_per_question": config.CACHE_REUSE_REQUESTS,
+            "upload_rate": config.KV_REUSE_RATE if upload_reuse else None,
+            "repair_fraction": settings["repair_fraction"] if upload_reuse else None,
+            "mapper_fit_route": ("base" if system_arm == "cachebridge"
+                                 else "medqa_qkv" if upload_reuse else None),
+        }
     if study:
         for method, entry in results.items():
             entry["cache_entry_bytes_p50"] = codec_study.entry_bytes_p50(replays[method])

@@ -4,10 +4,13 @@ from statistics import mean, median
 
 from ..validation.e2e_workload import distribution
 from ..validation.reuse_experiment.request_schedule import make_reuse_trace
+from .system_comparison import SYSTEM_ARMS
 
 
 def pressure_arms(spec):
     """Return method -> (storage/fit codec, cache budget in MiB)."""
+    if arm := spec.get("system_arm"):
+        return {arm: SYSTEM_ARMS[arm]}
     if spec.get("native_only"):
         return {"target_native_4096mib": ("bitpack5", 4096)}
     if spec.get("upload_reuse"):

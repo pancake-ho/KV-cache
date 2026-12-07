@@ -19,5 +19,17 @@ source "$conda_base/etc/profile.d/conda.sh"
 conda activate lab
 set -u
 
+if [[ ${KV_TOP_ARCH_MAIN:-} == paper-system-compare-hotpotqa ]]; then
+    unset KV_UPLINK_RATE
+    arm_list=$(python -c 'from proposed.communication.system_comparison import SYSTEM_ARMS; print(" ".join(SYSTEM_ARMS))')
+    read -r -a arms <<< "$arm_list"
+    for arm in "${arms[@]}"; do
+        printf 'System comparison arm %s\n' "$arm"
+        KV_POSTER_SYSTEM_ARM="$arm" unshare --user --map-root-user --mount --net --propagation private \
+            python -u -c 'from proposed.communication.private_network import run; run()'
+    done
+    exit 0
+fi
+
 exec unshare --user --map-root-user --mount --net --propagation private \
     python -u -c 'from proposed.communication.private_network import run; run()'

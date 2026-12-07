@@ -1,4 +1,4 @@
-"""Generate the requested prefix on the UD and send its actual packed GPU KV."""
+"""Generate the requested prefix on the UD and send its actual GPU KV."""
 
 import os
 from pathlib import Path
@@ -6,6 +6,7 @@ import socket
 from time import perf_counter
 
 from .. import config
+from ..system_comparison import SYSTEM_ARMS
 from ..rx.kv_reuse import prefix_digest
 from ..rx.kv_upload import read_control
 from .kv_upload import upload
@@ -50,7 +51,8 @@ def main():
     snapshot = Path(os.environ["KV_UPLINK_SOURCE_SNAPSHOT"]).resolve(strict=True)
     uplink_mbps = int(config.KV_REUSE_RATE.removesuffix("mbit"))
     device = torch.device("cuda:0")
-    codec = KVBitpackCodec()
+    storage_codec, _ = SYSTEM_ARMS[config.SYSTEM_ARM] if config.SYSTEM_ARM else ("bitpack5", None)
+    codec = None if storage_codec == "raw" else KVBitpackCodec()
     with connect_to_es(config.ES_IP, config.UD_IP, config.KV_REUSE_PORT) as peer:
         peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         lora = LocalSourceLoRA(directory, model_id)

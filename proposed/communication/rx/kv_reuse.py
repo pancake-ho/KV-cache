@@ -1,4 +1,4 @@
-"""Admit the received bitpack5 object directly into the ES serving cache."""
+"""Admit a directly uploaded KV object into the ES serving cache."""
 
 from hashlib import sha256
 import json
@@ -6,7 +6,7 @@ from time import perf_counter
 
 from ..protocol import MAX_BYTES
 from .kv_upload import read_control, send_control
-from .transport import receive_frame
+from .transport import decode_kv, receive_frame
 
 
 def prefix_digest(tokens):
@@ -24,7 +24,7 @@ class UploadedPrefix:
 
         started = perf_counter()
         fingerprint = self.source["adapter_sha256"]
-        if not cache.codec or (request.model_id, request.adapter_id) != (
+        if (request.model_id, request.adapter_id) != (
             self.source["model_id"], self.source["adapter_id"],
         ):
             raise ValueError("Upload producer is outside the configured source route")
@@ -37,7 +37,8 @@ class UploadedPrefix:
         }
         send_control(self.peer, {**identity, "token_ids": tokens})
         header = read_control(self.peer)
-        if header["codec"] != "bitpack5" or any(
+        codec = "bitpack5" if cache.codec is not None else "bf16"
+        if header["codec"] != codec or any(
             header["object"].get(key) != value for key, value in identity.items()
         ):
             raise ValueError("Received object identity differs from the requested prefix")
@@ -45,17 +46,23 @@ class UploadedPrefix:
         layer_count = self.identity.layers
         width = self.identity.heads * self.identity.width
         shape = (1, self.identity.heads, len(tokens), self.identity.width)
-        payload_width = width * BITS // 8
-        sizes = [2 * len(tokens) * payload_width, 2 * len(tokens) * 4] * layer_count
+        packed = codec == "bitpack5"
+        if packed:
+            payload_width = width * BITS // 8
+            sizes = [2 * len(tokens) * payload_width, 2 * len(tokens) * 4] * layer_count
+            layout = [((2, len(tokens), payload_width), torch.uint8),
+                      ((2, len(tokens)), torch.float32)] * layer_count
+            logical_shapes = [list(shape)] * layer_count
+        else:
+            sizes = [len(tokens) * width * 2] * (2 * layer_count)
+            layout = [(shape, torch.bfloat16)] * (2 * layer_count)
+            logical_shapes = []
         expected_bytes = sum(sizes)
         if header["chunk_bytes"] != sizes or not 0 < expected_bytes <= min(MAX_BYTES, cache.capacity_bytes):
             raise ValueError("Invalid uploaded KV shape or cache budget")
-        if header["logical_shapes"] != [list(shape)] * layer_count:
+        if header["logical_shapes"] != logical_shapes:
             raise ValueError("Invalid uploaded logical KV tensor shape")
-        expected_layout = [
-            [[2, len(tokens), payload_width], "torch.uint8"], [[2, len(tokens)], "torch.float32"],
-        ] * layer_count
-        if header["wire_layout"] != expected_layout:
+        if header["wire_layout"] != [[list(dimensions), str(dtype)] for dimensions, dtype in layout]:
             raise ValueError("Invalid uploaded KV wire layout")
 
         buffers = [bytearray(size) for size in sizes]
@@ -65,25 +72,43 @@ class UploadedPrefix:
         receive_ms = (perf_counter() - receiving) * 1000
         send_control(self.peer, {"received_bytes": expected_bytes, "receive_ms": receive_ms})
         staging = perf_counter()
-        packed = []
-        for i in range(layer_count):
-            payload = torch.frombuffer(buffers[2 * i], dtype=torch.uint8).reshape(2, len(tokens), payload_width)
-            scales = torch.frombuffer(buffers[2 * i + 1], dtype=torch.float32).reshape(2, len(tokens))
-            packed.append(PackedLayer(payload.to(self.device), scales.to(self.device), shape, torch.bfloat16))
+        layers, _ = decode_kv(
+            buffers, [(dimensions, dtype, self.device) for dimensions, dtype in layout],
+            (), None, False,
+        )
+        if packed:
+            layers = tuple(PackedLayer(payload, scales, shape, torch.bfloat16) for payload, scales in layers)
         torch.cuda.synchronize(self.device)
         stage_ms = (perf_counter() - staging) * 1000
 
         admission = perf_counter()
         cluster_id = cache.index.assign(request.text)["cluster_id"]
-        metrics = {"policy": "lru"}
-        cache.admit(Entry(request, tuple(packed), expected_bytes, fingerprint), cluster_id, metrics=metrics)
-        if metrics.get("admission") != "stored" or cache.entries[request.request_id].size_bytes != expected_bytes:
+        clock_start = perf_counter()
+        policy = cache.policy
+        metrics = {"policy": "lru" if policy is None else policy.name}
+        if policy is not None:
+            policy.observe(request, fingerprint)
+            metrics["observation_ms"] = (perf_counter() - clock_start) * 1000
+            policy_start = perf_counter()
+            accepted = policy.admit(request, fingerprint, expected_bytes, cache.entries)
+            metrics["admission_policy_ms"] = (perf_counter() - policy_start) * 1000
+        else:
+            accepted = True
+        if accepted:
+            cache.admit(Entry(request, layers, expected_bytes, fingerprint), cluster_id, metrics=metrics)
+        else:
+            metrics["admission"] = "below_policy_threshold"
+        stored = metrics.get("admission") == "stored"
+        if stored and cache.entries[request.request_id].size_bytes != expected_bytes:
+            raise RuntimeError("Uploaded cache entry size differs from the payload")
+        if not stored and policy is None:
             raise RuntimeError("Uploaded object was not admitted")
         admit_ms = (perf_counter() - admission) * 1000
         send_control(self.peer, {"staged_bytes": expected_bytes, "gpu_stage_ms": stage_ms})
         elapsed = (perf_counter() - started) * 1000
         return {
-            "request_id": request.request_id, "path": "uploaded_source", "reused_from": None,
+            "request_id": request.request_id, "path": "uploaded_source" if stored else "upload_rejected",
+            "reused_from": None,
             "application_ms": elapsed, "resident_kv_bytes": cache.bytes,
             "cache_policy_metrics": metrics,
             "source_upload": {

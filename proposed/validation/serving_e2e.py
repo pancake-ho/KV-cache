@@ -115,7 +115,7 @@ def pilot_check(rows, method):
         raise RuntimeError(f"{method} pilot did not exercise {sorted(absent)}")
 
 
-def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
+def models_and_prompts(settings, qa, old, device, *, load_runtime=True, load_source=True):
     import torch
     from huggingface_hub import hf_hub_download
     from huggingface_hub.utils import LocalEntryNotFoundError
@@ -193,8 +193,11 @@ def models_and_prompts(settings, qa, old, device, *, load_runtime=True):
     if not load_runtime:
         return None, identities, snapshots, cohort, prompts
     keys = [identity.name for identity in identities]
+    model_specs = tuple(zip(keys, models, strict=True))
+    if not load_source:
+        model_specs = model_specs[1:]
     runtime = QwenRuntime(
-        {name: model.load(device, torch.bfloat16) for name, model in zip(keys, models, strict=True)},
+        {name: model.load(device, torch.bfloat16) for name, model in model_specs},
         dict(zip(keys, tokenizers, strict=True)), device,
     )
     return runtime, identities, snapshots, cohort, prompts
